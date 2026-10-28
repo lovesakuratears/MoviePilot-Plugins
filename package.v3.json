@@ -1,4 +1,17 @@
 {
+  "NotifyExt": {
+    "name": "消息通知扩展",
+    "description": "拦截设定时间内重复消息、按规则拦截或聚合分发消息（V3 兼容版）。",
+    "labels": "工具,消息通知",
+    "version": "3.0.0",
+    "icon": "message_a.png",
+    "author": "Attente(原版) / local(V3 适配)",
+    "level": 1,
+    "system_version": ">=3.0.0",
+    "history": {
+      "3.0.0": "改写为 MoviePilot V3 插件：移除 BackgroundScheduler，聚合改用宿主一次性任务；以 Vuetify JSON 提供规则配置。"
+    }
+  },
   "TmdbHostUpdater": {
     "name": "TMDB Host更新",
     "description": "定时从CheckTMDB获取最新TMDB hosts，自动更新系统hosts文件，解决TMDB无法访问问题。",
