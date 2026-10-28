@@ -123,7 +123,7 @@ class NotifyExt(_PluginBase):
     plugin_name = "消息通知扩展"
     plugin_desc = "按正则规则拦截消息，或在指定时间窗口内聚合同类消息后合并发送。"
     plugin_icon = "message_a.png"
-    plugin_version = "3.0.0"
+    plugin_version = "3.1.0"
     plugin_label = "工具,消息通知"
     plugin_author = "Attente(原版) / local(V3 适配)"
     author_url = "https://github.com/wikrin"

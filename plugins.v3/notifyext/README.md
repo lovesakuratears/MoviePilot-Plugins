@@ -29,9 +29,9 @@
 本地插件源（推荐，便于持续修改）：
 
 1. 把本目录所在仓库放入 `PLUGIN_LOCAL_REPO_PATHS`（例如 `/config/plugins/local-plugins`）；
-2. 插件市场会显示 `NotifyExt 3.0.0`（本地来源），直接安装即可。
+2. 插件市场会显示 `NotifyExt 3.1.0`（本地来源），直接安装即可。
 
-或直接解压 `releases/NotifyExt-3.0.0.zip` 到本地源根目录，再用插件市场安装。
+或直接解压 `releases/NotifyExt-3.1.0.zip` 到本地源根目录，再用插件市场安装。
 
 ## 规则管理
 
