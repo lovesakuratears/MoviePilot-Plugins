@@ -514,9 +514,28 @@ class NotifyExt(_PluginBase):
             if action == ACTION_AGGREGATE and self._aggregate_enabled(rule):
                 self._enqueue(rule, message)
                 return True
-            logger.info(f"通知扩展：规则「{rule.get('name')}」已拦截消息 {message.title}")
+            logger.info(
+                f"通知扩展：拦截消息｜规则「{rule.get('name')}」"
+                f"｜{self._message_summary(message)}"
+            )
             return True
         return None
+
+    @staticmethod
+    def _message_summary(message: Message, text_limit: int = 120) -> str:
+        """
+        生成单行消息摘要，供日志事后复查。
+
+        :param message: 消息对象
+        :param text_limit: 正文截断长度
+        :return: 形如「类型 Manual/DownloadFail｜标题 …｜正文 …」的摘要
+        """
+        mtype = (message.mtype.value if message.mtype else "") or "-"
+        ctype = (message.ctype.name if message.ctype else "") or "-"
+        text = " ".join((message.text or "").split())
+        if len(text) > text_limit:
+            text = text[:text_limit] + "…"
+        return f"类型 {mtype}/{ctype}｜标题 {message.title or '-'}｜正文 {text or '-'}"
 
     @staticmethod
     def _rule_matches(rule: Dict[str, Any], message: Message) -> bool:
@@ -587,6 +606,10 @@ class NotifyExt(_PluginBase):
             }
         )
         self.save_data(key="cache", value=self._cache)
+        logger.info(
+            f"通知扩展：消息已入聚合分组「{key}」｜{self._message_summary(message)}"
+            f"｜组内 {len(group)} 条，{wait} 分钟后合并发送"
+        )
         scheduled = add_plugin_once_job(
             plugin_id=self.__class__.__name__,
             job_id=f"{self.plugin_config_prefix}{key}",
@@ -627,6 +650,10 @@ class NotifyExt(_PluginBase):
         try:
             self._passing = True
             ChainBase().post_message(Message(**payload))
+            logger.info(
+                f"通知扩展：聚合分组「{key}」已合并发送 {len(messages)} 条消息"
+                f"｜时间窗口 {messages[0]['time']} ~ {messages[-1]['time']}"
+            )
         except Exception as err:
             logger.error(f"通知扩展：聚合消息发送失败：{err}")
         finally:
