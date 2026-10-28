@@ -6,10 +6,11 @@
     "version": "3.0.0",
     "icon": "message_a.png",
     "author": "Attente(原版) / local(V3 适配)",
+    "author_url": "https://github.com/wikrin",
     "level": 1,
     "system_version": ">=3.0.0",
     "history": {
-      "3.0.0": "改写为 MoviePilot V3 插件：移除 BackgroundScheduler，聚合改用宿主一次性任务；以 Vuetify JSON 提供规则配置。"
+      "v3.0.0": "改写为 MoviePilot V3 插件：移除 BackgroundScheduler，聚合改用宿主一次性任务；以 Vuetify JSON 提供多规则编辑（新增/删除按钮）；聚合缓存持久化并在加载时自动恢复。"
     }
   },
   "TmdbHostUpdater": {

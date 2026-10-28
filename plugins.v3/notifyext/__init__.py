@@ -12,8 +12,11 @@
 """
 
 import re
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
+
+from pydantic import BaseModel, Field
 
 from app.plugins import _PluginBase
 from app.schemas.message import Message
@@ -33,6 +36,14 @@ ACTION_BLOCK = "block"
 ACTION_AGGREGATE = "aggregate"
 
 
+class ApiResponse(BaseModel):
+    """V3 API 统一响应模型"""
+
+    success: bool = Field(..., description="是否成功")
+    message: str = Field("", description="消息")
+    data: Optional[Dict[str, Any]] = Field(None, description="数据")
+
+
 class NotifyExt(_PluginBase):
     """按规则拦截或聚合消息通知。"""
 
@@ -47,26 +58,79 @@ class NotifyExt(_PluginBase):
     plugin_order = 5
     auth_level = 1
 
-    # 私有属性
-    _enabled = False
-    _rules: List[Dict[str, Any]] = []
-    _passing = False
-    _cache: Dict[str, List[Dict[str, Any]]] = {}
+    # 私有属性（仅类型注解；实例状态统一在 init_plugin 中初始化，避免可变类属性被实例共享）
+    _enabled: bool
+    _rules: List[Dict[str, Any]]
+    _passing: bool
+    _cache: Dict[str, List[Dict[str, Any]]]
+    _has_config: bool
 
     def init_plugin(self, config: dict = None) -> None:
         """读取插件配置并恢复未发送的聚合消息。"""
-        self.stop_service()
-        self._cache = {}
-        self._rules = []
+        # 先取消上一轮遗留的聚合任务，避免重复调度
+        previous_cache = getattr(self, "_cache", None) or {}
+        for key in list(previous_cache.keys()):
+            remove_plugin_once_job(
+                self.__class__.__name__,
+                f"{self.plugin_config_prefix}{key}",
+            )
+        # 实例级状态初始化
         self._enabled = False
+        self._rules = []
+        self._cache = {}
+        self._passing = False
+        self._has_config = config is not None
         if not config:
             return
         self._enabled = bool(config.get("enabled"))
         self._rules = self._normalize_rules(config.get("rules"))
+        self._cache = self._restore_cache()
+
+    def _restore_cache(self) -> Dict[str, List[Dict[str, Any]]]:
+        """
+        从插件数据读回未发送的聚合消息，并按剩余等待时间重排发送任务。
+
+        :return: 恢复后的聚合缓存
+        """
+        saved = self.get_data(key="cache")
+        if not isinstance(saved, dict):
+            return {}
+        restored: Dict[str, List[Dict[str, Any]]] = {}
+        now = time.time()
+        for key, messages in saved.items():
+            if not isinstance(messages, list) or not messages:
+                continue
+            restored[key] = messages
+            # 插件未启用时不重排任务，缓存保留，待启用后随新消息一并发送
+            if not self._enabled:
+                continue
+            deadlines = [
+                item.get("deadline") or 0
+                for item in messages
+                if isinstance(item, dict)
+            ]
+            deadline = max([d for d in deadlines if d], default=0)
+            if deadline:
+                delay_seconds = max(1, int(deadline - now))
+            else:
+                # 兼容没有 deadline 的旧缓存：按规则等待时间补排
+                rule = self._rule_by_key(key) or {}
+                delay_seconds = max(1, int(rule.get("wait_minutes") or 1) * 60)
+            scheduled = add_plugin_once_job(
+                plugin_id=self.__class__.__name__,
+                job_id=f"{self.plugin_config_prefix}{key}",
+                func=self._flush_group,
+                name=f"{self.plugin_name} 聚合发送 {key}",
+                delay_seconds=delay_seconds,
+                func_kwargs={"key": key},
+            )
+            if not scheduled:
+                logger.warning(f"通知扩展：恢复聚合任务失败，分组 {key} 将在下次同组消息到达时发送")
+        return restored
 
     def get_state(self) -> bool:
         """返回插件启用状态。"""
-        return self._enabled
+        return bool(getattr(self, "_enabled", False))
 
     @staticmethod
     def get_command() -> List[Dict[str, Any]]:
@@ -74,11 +138,74 @@ class NotifyExt(_PluginBase):
         return []
 
     def get_api(self) -> List[Dict[str, Any]]:
-        """本插件不注册后端 API。"""
-        return []
+        """注册规则增删接口，供配置页按钮调用。"""
+        return [
+            {
+                "path": "/add_rule",
+                "endpoint": self._api_add_rule,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "新增规则",
+                "description": "追加一条默认规则并保存插件配置",
+                "response_model": ApiResponse,
+            },
+            {
+                "path": "/delete_rule",
+                "endpoint": self._api_delete_rule,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "删除规则",
+                "description": "按索引删除一条规则并保存插件配置",
+                "response_model": ApiResponse,
+            },
+        ]
+
+    def _api_add_rule(self) -> Dict[str, Any]:
+        """追加一条默认规则并持久化配置。"""
+        rules = list(getattr(self, "_rules", None) or [])
+        new_rule = self._default_rule()
+        new_rule["name"] = f"新规则 {len(rules) + 1}"
+        rules.append(new_rule)
+        self._persist_rules(rules)
+        return {
+            "success": True,
+            "message": f"已新增规则，当前共 {len(rules)} 条",
+            "data": {"count": len(rules)},
+        }
+
+    def _api_delete_rule(self, index: int = -1) -> Dict[str, Any]:
+        """按索引删除规则并持久化配置。"""
+        rules = list(getattr(self, "_rules", None) or [])
+        try:
+            position = int(index)
+        except (TypeError, ValueError):
+            position = -1
+        if not 0 <= position < len(rules):
+            return {
+                "success": False,
+                "message": f"规则索引 {index} 不存在",
+                "data": {"count": len(rules)},
+            }
+        removed = rules.pop(position)
+        self._persist_rules(rules)
+        return {
+            "success": True,
+            "message": f"已删除规则「{removed.get('name')}」",
+            "data": {"count": len(rules)},
+        }
+
+    def _persist_rules(self, rules: List[Dict[str, Any]]) -> None:
+        """把规则列表写回插件配置并立即生效。"""
+        self._rules = rules
+        self.update_config(
+            {
+                "enabled": bool(getattr(self, "_enabled", False)),
+                "rules": rules,
+            }
+        )
 
     def get_form(self) -> Tuple[Optional[List[dict]], Dict[str, Any]]:
-        """返回插件配置表单与默认配置。"""
+        """返回插件配置表单与默认配置，按现有规则逐条生成编辑区块。"""
         msgtype_options = [
             {"title": item.value, "value": item.value} for item in MessageType
         ]
@@ -86,196 +213,217 @@ class NotifyExt(_PluginBase):
             {"title": "直接拦截（不发送）", "value": ACTION_BLOCK},
             {"title": "聚合后发送", "value": ACTION_AGGREGATE},
         ]
-        form = [
+        enabled = bool(getattr(self, "_enabled", False))
+        rules = list(getattr(self, "_rules", None) or [])
+        if not rules and not getattr(self, "_has_config", False):
+            # 首次安装：提供一条示例规则，保存后即可生效
+            rules = [self._default_rule()]
+        content: List[dict] = [
             {
-                "component": "VForm",
+                "component": "VAlert",
+                "props": {
+                    "type": "info",
+                    "variant": "tonal",
+                    "class": "mb-3",
+                    "text": "命中规则的消息会在发送前被处理：选择「直接拦截」时不推送但仍写入消息中心；"
+                            "选择「聚合后发送」时先暂存，等待时间结束后把同一规则的消息合并成一条发送。",
+                },
+            },
+            {
+                "component": "VRow",
                 "content": [
                     {
-                        "component": "VAlert",
-                        "props": {
-                            "type": "info",
-                            "variant": "tonal",
-                            "class": "mb-3",
-                            "text": "命中规则的消息会在发送前被处理：选择「直接拦截」时不推送但仍写入消息中心；"
-                                    "选择「聚合后发送」时先暂存，等待时间结束后把同一规则的消息合并成一条发送。",
-                        },
-                    },
-                    {
-                        "component": "VRow",
+                        "component": "VCol",
+                        "props": {"cols": 12, "md": 4},
                         "content": [
                             {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VSwitch",
-                                        "props": {
-                                            "model": "enabled",
-                                            "label": "启用插件",
-                                            "color": "primary",
-                                        },
-                                    }
-                                ],
+                                "component": "VSwitch",
+                                "props": {
+                                    "model": "enabled",
+                                    "label": "启用插件",
+                                    "color": "primary",
+                                },
                             }
                         ],
                     },
                     {
-                        "component": "VRow",
+                        "component": "VCol",
+                        "props": {"cols": 12, "md": 4},
                         "content": [
                             {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VSelect",
-                                        "props": {
-                                            "model": "rules.mtype",
-                                            "label": "通知类型（留空表示全部）",
-                                            "items": msgtype_options,
-                                            "item_title": "title",
-                                            "item_value": "value",
-                                            "clearable": True,
-                                        },
+                                "component": "VBtn",
+                                "props": {
+                                    "color": "primary",
+                                    "variant": "flat",
+                                    "prependIcon": "mdi-plus",
+                                },
+                                "events": {
+                                    "click": {
+                                        "api": "plugin/NotifyExt/add_rule",
+                                        "method": "post",
+                                        "params": {},
                                     }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VSelect",
-                                        "props": {
-                                            "model": "rules.ctype",
-                                            "label": "内容类型（留空表示全部）",
-                                            "items": [
-                                                {"title": item.value, "value": item.name}
-                                                for item in NotificationType
-                                            ],
-                                            "item_title": "title",
-                                            "item_value": "value",
-                                            "clearable": True,
-                                        },
-                                    }
-                                ],
-                            },
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "rules.title_pattern",
-                                            "label": "标题正则（留空表示不限制）",
-                                            "placeholder": "例如：种子下载失败",
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 6},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "rules.text_pattern",
-                                            "label": "正文正则（留空表示不限制）",
-                                            "placeholder": "例如：无法打开链接",
-                                        },
-                                    }
-                                ],
-                            },
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VSelect",
-                                        "props": {
-                                            "model": "rules.action",
-                                            "label": "处理方式",
-                                            "items": action_options,
-                                            "item_title": "title",
-                                            "item_value": "value",
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "rules.wait_minutes",
-                                            "label": "聚合等待时间（分钟）",
-                                            "type": "number",
-                                            "hint": "仅聚合方式使用，0 表示按拦截处理",
-                                            "persistent_hint": True,
-                                        },
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12, "md": 4},
-                                "content": [
-                                    {
-                                        "component": "VTextField",
-                                        "props": {
-                                            "model": "rules.name",
-                                            "label": "规则名称（用于区分聚合分组）",
-                                            "placeholder": "例如：下载失败",
-                                        },
-                                    }
-                                ],
-                            },
-                        ],
-                    },
-                    {
-                        "component": "VRow",
-                        "content": [
-                            {
-                                "component": "VCol",
-                                "props": {"cols": 12},
-                                "content": [
-                                    {
-                                        "component": "VSwitch",
-                                        "props": {
-                                            "model": "rules.enabled",
-                                            "label": "启用该规则",
-                                            "color": "primary",
-                                        },
-                                    }
-                                ],
+                                },
+                                "text": "新增规则",
                             }
                         ],
                     },
                 ],
-            }
+            },
         ]
+        if not rules:
+            content.append(
+                {
+                    "component": "VAlert",
+                    "props": {"type": "warning", "variant": "tonal", "class": "mb-3"},
+                    "text": "当前没有任何规则：点击上方「新增规则」创建，然后重新打开本配置页进行编辑。",
+                }
+            )
+        for index, rule in enumerate(rules):
+            content.append(
+                self._rule_card(index, rule, msgtype_options, action_options)
+            )
+        content.append(
+            {
+                "component": "VAlert",
+                "props": {"type": "warning", "variant": "tonal", "class": "mt-3"},
+                "text": "「新增规则 / 删除规则」会立即写入插件配置；"
+                        "操作后请关闭并重新打开配置页再继续编辑，避免用旧页面保存覆盖改动。",
+            }
+        )
+        form = [{"component": "VForm", "content": content}]
         model = {
-            "enabled": False,
-            "rules": self._default_rule(),
+            "enabled": enabled,
+            "rules": rules,
         }
         return form, model
 
+    @staticmethod
+    def _rule_card(
+        index: int,
+        rule: Dict[str, Any],
+        msgtype_options: List[dict],
+        action_options: List[dict],
+    ) -> dict:
+        """
+        生成单条规则的编辑区块，字段绑定 ``rules.<index>.*``。
+
+        :param index: 规则在配置列表中的下标
+        :param rule: 规则配置（用于展示标题）
+        :param msgtype_options: 通知类型下拉项
+        :param action_options: 处理方式下拉项
+        :return: Vuetify JSON 卡片
+        """
+
+        def field(col_md: int, component: str, model: str, label: str,
+                  **extra: Any) -> dict:
+            props = {"model": model, "label": label}
+            props.update(extra)
+            return {
+                "component": "VCol",
+                "props": {"cols": 12, "md": col_md},
+                "content": [{"component": component, "props": props}],
+            }
+
+        prefix = f"rules.{index}"
+        return {
+            "component": "VCard",
+            "props": {"variant": "outlined", "class": "mb-3"},
+            "content": [
+                {
+                    "component": "VCardTitle",
+                    "props": {"class": "py-2"},
+                    "text": f"规则 {index + 1}：{rule.get('name') or '未命名规则'}",
+                },
+                {
+                    "component": "VCardText",
+                    "content": [
+                        {
+                            "component": "VRow",
+                            "content": [
+                                field(6, "VTextField", f"{prefix}.name",
+                                      "规则名称（用于区分聚合分组）",
+                                      placeholder="例如：下载失败"),
+                                field(6, "VSwitch", f"{prefix}.enabled",
+                                      "启用该规则", color="primary"),
+                            ],
+                        },
+                        {
+                            "component": "VRow",
+                            "content": [
+                                field(6, "VSelect", f"{prefix}.mtype",
+                                      "通知类型（留空表示全部）",
+                                      items=msgtype_options,
+                                      item_title="title", item_value="value",
+                                      clearable=True),
+                                field(6, "VSelect", f"{prefix}.ctype",
+                                      "内容类型（留空表示全部）",
+                                      items=[
+                                          {"title": item.value, "value": item.name}
+                                          for item in NotificationType
+                                      ],
+                                      item_title="title", item_value="value",
+                                      clearable=True),
+                            ],
+                        },
+                        {
+                            "component": "VRow",
+                            "content": [
+                                field(6, "VTextField", f"{prefix}.title_pattern",
+                                      "标题正则（留空表示不限制）",
+                                      placeholder="例如：种子下载失败"),
+                                field(6, "VTextField", f"{prefix}.text_pattern",
+                                      "正文正则（留空表示不限制）",
+                                      placeholder="例如：无法打开链接"),
+                            ],
+                        },
+                        {
+                            "component": "VRow",
+                            "content": [
+                                field(4, "VSelect", f"{prefix}.action",
+                                      "处理方式",
+                                      items=action_options,
+                                      item_title="title", item_value="value"),
+                                field(4, "VTextField", f"{prefix}.wait_minutes",
+                                      "聚合等待时间（分钟）",
+                                      type="number",
+                                      hint="仅聚合方式使用，0 表示按拦截处理",
+                                      persistent_hint=True),
+                            ],
+                        },
+                    ],
+                },
+                {
+                    "component": "div",
+                    "props": {"class": "text-right pb-3 pr-4"},
+                    "content": [
+                        {
+                            "component": "VBtn",
+                            "props": {
+                                "color": "error",
+                                "variant": "text",
+                                "size": "small",
+                                "prependIcon": "mdi-delete-outline",
+                            },
+                            "events": {
+                                "click": {
+                                    "api": "plugin/NotifyExt/delete_rule",
+                                    "method": "post",
+                                    "params": {"index": index},
+                                }
+                            },
+                            "text": "删除该规则",
+                        }
+                    ],
+                },
+            ],
+        }
+
     def get_page(self) -> Optional[List[dict]]:
         """返回插件详情页，展示当前规则与聚合缓存。"""
-        if not self._enabled:
+        rules = getattr(self, "_rules", None) or []
+        cache = getattr(self, "_cache", None) or {}
+        if not getattr(self, "_enabled", False):
             return [
                 {
                     "component": "VAlert",
@@ -283,7 +431,7 @@ class NotifyExt(_PluginBase):
                 }
             ]
         rule_rows = []
-        for rule in self._rules:
+        for rule in rules:
             rule_rows.append(
                 {
                     "component": "VRow",
@@ -321,8 +469,8 @@ class NotifyExt(_PluginBase):
                     "type": "info",
                     "variant": "tonal",
                     "class": "mb-3",
-                    "text": f"已启用 {sum(1 for rule in self._rules if rule.get('enabled'))} 条规则，"
-                            f"当前聚合缓存 {len(self._cache)} 组。",
+                    "text": f"已启用 {sum(1 for rule in rules if rule.get('enabled'))} 条规则，"
+                            f"当前聚合缓存 {len(cache)} 组。",
                 },
             }
         ]
@@ -341,10 +489,10 @@ class NotifyExt(_PluginBase):
         :param message: 待下发的消息对象
         :return: 拦截或已聚合时返回 True，放行时返回 None
         """
-        if not self._enabled or message is None:
+        if not getattr(self, "_enabled", False) or message is None:
             return None
         # 插件自身重新下发合并消息时不再二次处理，避免递归
-        if self._passing:
+        if getattr(self, "_passing", False):
             return None
         try:
             return self._process_message(message)
@@ -359,7 +507,7 @@ class NotifyExt(_PluginBase):
         :param message: 待处理消息
         :return: 已拦截或已入组时返回 True，否则返回 None
         """
-        for rule in self._rules:
+        for rule in getattr(self, "_rules", None) or []:
             if not rule.get("enabled") or not self._rule_matches(rule, message):
                 continue
             action = rule.get("action") or ACTION_BLOCK
@@ -433,6 +581,8 @@ class NotifyExt(_PluginBase):
                 "title": message.title,
                 "text": message.text,
                 "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                # 记录该组的发送截止时间，供插件重启后按剩余等待时间恢复任务
+                "deadline": time.time() + wait * 60,
                 "payload": snapshot,
             }
         )
@@ -484,7 +634,7 @@ class NotifyExt(_PluginBase):
 
     def _rule_by_key(self, key: str) -> Optional[Dict[str, Any]]:
         """按分组键查找规则。"""
-        for rule in self._rules:
+        for rule in getattr(self, "_rules", None) or []:
             if self._rule_key(rule) == key:
                 return rule
         return None
@@ -540,9 +690,8 @@ class NotifyExt(_PluginBase):
 
     def stop_service(self) -> None:
         """停止服务：清理聚合任务，聚合缓存保留以便恢复。"""
-        if self._cache:
-            for key in list(self._cache.keys()):
-                remove_plugin_once_job(
-                    self.__class__.__name__,
-                    f"{self.plugin_config_prefix}{key}",
-                )
+        for key in list((getattr(self, "_cache", None) or {}).keys()):
+            remove_plugin_once_job(
+                self.__class__.__name__,
+                f"{self.plugin_config_prefix}{key}",
+            )

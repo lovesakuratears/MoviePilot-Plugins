@@ -7,7 +7,7 @@
 
 | 项目 | V2 原版 | 本版本 |
 | --- | --- | --- |
-| 配置界面 | Vue 联邦组件，规则存三张数据表 | Vuetify JSON 表单，规则存插件配置 |
+| 配置界面 | Vue 联邦组件，规则存三张数据表 | Vuetify JSON 表单，逐条规则卡片编辑（含新增/删除按钮），规则存插件配置 |
 | 延迟聚合 | 插件内 `BackgroundScheduler` | `app.sdk.scheduler.add_plugin_once_job`（宿主一次性任务） |
 | 消息对象 | `app.schemas.message.Notification` | `app.schemas.message.Message` |
 | 拦截方式 | `get_module()` 劫持 `post_message` | 相同；返回 `True` 即短路，不再下发 |
@@ -30,8 +30,14 @@
 
 或直接解压 `releases/NotifyExt-3.0.0.zip` 到本地源根目录，再用插件市场安装。
 
+## 规则管理
+
+- 配置页按现有规则逐条生成编辑卡片，字段直接绑定 `rules.<下标>.*`，修改后随插件配置保存；
+- 「新增规则」按钮调用 `POST /api/v1/plugin/NotifyExt/add_rule`，追加一条默认规则并立即写入配置；
+- 每张卡片的「删除该规则」按钮调用 `POST /api/v1/plugin/NotifyExt/delete_rule`（按 `index` 删除）；
+- 新增/删除会立即持久化，操作后需关闭并重新打开配置页再继续编辑，避免用旧页面保存覆盖改动。
+
 ## 已知限制
 
-- 聚合状态保存在插件数据（`save_data("cache")`），但恢复时不自动重排任务；插件重载后未发出的聚合内容会在下次同组消息到来时一并发出。
 - 不带 `userid` 的消息在宿主的 `plugin_short_circuit` 只对返回非空、非 list 生效；因此本插件返回 `True` 而不是 `False`。
 - 只在插件启用状态下生效；禁用后立即恢复原始通知行为。
