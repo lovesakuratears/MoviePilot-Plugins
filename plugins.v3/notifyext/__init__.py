@@ -54,6 +54,21 @@ YEAR_RE = re.compile(r"(?:19|20)\d{2}")
 # 标题归一化用（实体提取兜底）
 TITLE_NORM_RE = re.compile(r"[^0-9a-z\u4e00-\u9fff]+")
 
+# 下载消息正文里的片名来源（「描述：尚公主 | 第14集 | …」），优先级高于种子名
+DESC_TITLE_RE = re.compile(r"描述[：:]\s*([^|\n]+)")
+
+# 种子行片名前缀（「种子：Tigers Sniff the Rose 2026 S01E14 …」→ 取到季集标记之前）
+SEED_RE = re.compile(r"种子[：:]\s*(.+?)\s+S\s*\d{1,2}\s*[Ee]", re.IGNORECASE)
+
+# 中文集号（「第14集」），种子行缺 SxxExx 时的集号兜底
+CN_EP_RE = re.compile(r"第\s*(\d{1,3})\s*集")
+
+# 入库齐后仍未完成下载的兜底告警时长（小时，自组内首条下载起算）
+TIMEOUT_HOURS = 6
+
+# 6 小时兜底任务的 job_id 后缀（宿主同 id 重复注册语义未知，主任务与兜底任务分开）
+TO_JOB_SUFFIX = "#to"
+
 # 预设规则库：用户在配置页按需一键添加
 PRESET_RULES: List[Dict[str, Any]] = [
     {
@@ -75,8 +90,10 @@ PRESET_RULES: List[Dict[str, Any]] = [
     {
         "id": "entity_download_merge",
         "name": "同集下载与入库合并",
-        "desc": "同一影视同一集/季的「开始下载」与「已入库」消息合并为一条发送"
-                "（按 年份+季集 判定同一实体），等待 30 分钟；匹配条件可按站点文案自行调整。",
+        "desc": "同一影视（年份+季+片名，下载侧片名取「描述：」字段、缺则用「种子：」行）的"
+                "「开始下载」与「已入库」按状态机聚合：下载/入库集号凑齐立即合并发送；"
+                "静默 5 分钟内有 2 条以上下载先推下载聚合；仅 1 条下载继续等待入库；"
+                "首条下载起 6 小时未入库则推「下载异常」告警；匹配条件可按站点文案自行调整。",
         "rule": {
             "name": "同集下载与入库",
             "enabled": True,
@@ -85,7 +102,7 @@ PRESET_RULES: List[Dict[str, Any]] = [
             "title_pattern": "",
             "text_pattern": "已入库|种子[：:]",
             "action": ACTION_AGGREGATE,
-            "wait_minutes": 30,
+            "wait_minutes": 5,
             "entity_mode": True,
         },
     },
@@ -123,13 +140,9 @@ class NotifyExt(_PluginBase):
 
     def init_plugin(self, config: dict = None) -> None:
         """读取插件配置并恢复未发送的聚合消息。"""
-        # 先取消上一轮遗留的聚合任务，避免重复调度
-        previous_cache = getattr(self, "_cache", None) or {}
-        for key in list(previous_cache.keys()):
-            remove_plugin_once_job(
-                self.__class__.__name__,
-                f"{self.plugin_config_prefix}{key}",
-            )
+        # 先取消上一轮遗留的聚合任务（含 6 小时兜底），避免重复调度
+        for key in list((getattr(self, "_cache", None) or {}).keys()):
+            self._remove_jobs(key)
         # 实例级状态初始化
         self._enabled = False
         self._rules = []
@@ -144,7 +157,11 @@ class NotifyExt(_PluginBase):
 
     def _restore_cache(self) -> Dict[str, List[Dict[str, Any]]]:
         """
-        从插件数据读回未发送的聚合消息，并按剩余等待时间重排发送任务。
+        从插件数据读回未发送的聚合消息，并按规则重排发送任务。
+
+        - 旧缓存条目回填状态机字段（``kind``/``ts``/``pushed``/``eps``）；
+        - 普通规则按剩余静默时间重排单一任务；
+        - 实体规则经 ``_schedule_entity_jobs`` 恢复「静默 + 6 小时兜底」双任务。
 
         :return: 恢复后的聚合缓存
         """
@@ -152,29 +169,39 @@ class NotifyExt(_PluginBase):
         if not isinstance(saved, dict):
             return {}
         restored: Dict[str, List[Dict[str, Any]]] = {}
-        now = time.time()
         for key, messages in saved.items():
             if not isinstance(messages, list) or not messages:
                 continue
-            restored[key] = messages
-            # 插件未启用时不重排任务，缓存保留，待启用后随新消息一并发送
-            if not self._enabled:
+            entries = [item for item in messages if isinstance(item, dict)]
+            if not entries:
                 continue
-            deadlines = [
-                item.get("deadline") or 0
-                for item in messages
-                if isinstance(item, dict)
-            ]
+            for entry in entries:
+                self._normalize_entry(entry)
+            restored[key] = entries
+        # 先挂到实例属性：_schedule_entity_jobs 内部经 self._cache 读写分组
+        self._cache = restored
+        if not restored:
+            return restored
+        if not self._enabled:
+            # 插件未启用时不重排任务，缓存保留，待启用后随新消息一并发送
+            self.save_data(key="cache", value=restored)
+            return restored
+        now = time.time()
+        for key, entries in list(restored.items()):
+            rule = self._rule_by_key(key) or {}
+            if rule.get("entity_mode"):
+                self._schedule_entity_jobs(key, int(rule.get("wait_minutes") or 0))
+                continue
+            deadlines = [item.get("deadline") or 0 for item in entries]
             deadline = max([d for d in deadlines if d], default=0)
             if deadline:
                 delay_seconds = max(1, int(deadline - now))
             else:
                 # 兼容没有 deadline 的旧缓存：按规则等待时间补排
-                rule = self._rule_by_key(key) or {}
                 delay_seconds = max(1, int(rule.get("wait_minutes") or 1) * 60)
             scheduled = add_plugin_once_job(
                 plugin_id=self.__class__.__name__,
-                job_id=f"{self.plugin_config_prefix}{key}",
+                job_id=self._job_id(key),
                 func=self._flush_group,
                 name=f"{self.plugin_name} 聚合发送 {key}",
                 delay_seconds=delay_seconds,
@@ -182,13 +209,33 @@ class NotifyExt(_PluginBase):
             )
             if scheduled:
                 # 标记任务已注册，后续消息入组时无需重复注册
-                if messages and isinstance(messages[0], dict):
-                    messages[0]["scheduled"] = True
+                entries[0]["scheduled"] = True
             else:
                 logger.warning(f"通知扩展：恢复聚合任务失败，分组 {key} 将在下次同组消息到达时发送")
-        if restored:
-            self.save_data(key="cache", value=restored)
+        self.save_data(key="cache", value=restored)
         return restored
+
+    @classmethod
+    def _normalize_entry(cls, entry: Dict[str, Any]) -> None:
+        """
+        回填旧缓存条目缺失的状态机字段，保证实体规则读到完整结构。
+
+        :param entry: 分组条目（原地修改）
+        """
+        title = entry.get("title")
+        text = entry.get("text")
+        if not entry.get("kind"):
+            entry["kind"] = cls._kind_of(title, text)
+        if not entry.get("ts"):
+            try:
+                entry["ts"] = datetime.strptime(
+                    str(entry.get("time") or ""), "%Y-%m-%d %H:%M:%S"
+                ).timestamp()
+            except ValueError:
+                entry["ts"] = time.time()
+        entry.setdefault("pushed", False)
+        if entry.get("eps") is None:
+            entry["eps"] = cls._eps_of(title, text)
 
     def get_state(self) -> bool:
         """返回插件启用状态。"""
@@ -296,8 +343,12 @@ class NotifyExt(_PluginBase):
         cache = getattr(self, "_cache", None) or {}
         if key not in cache:
             return {"success": False, "message": f"分组 {key} 不存在", "data": None}
-        remove_plugin_once_job(self.__class__.__name__, f"{self.plugin_config_prefix}{key}")
+        self._remove_jobs(key)
         self._flush_group(key)
+        if key in cache:
+            # 实体组发送后可能仍保留继续等入库：任务已被移除，需重排
+            rule = self._rule_by_key(key) or {}
+            self._schedule_entity_jobs(key, int(rule.get("wait_minutes") or 0))
         return {"success": True, "message": "已立即发送该分组", "data": None}
 
     def _api_clear_group(self, key: str = "") -> Dict[str, Any]:
@@ -306,7 +357,7 @@ class NotifyExt(_PluginBase):
         cache = getattr(self, "_cache", None) or {}
         if key not in cache:
             return {"success": False, "message": f"分组 {key} 不存在", "data": None}
-        remove_plugin_once_job(self.__class__.__name__, f"{self.plugin_config_prefix}{key}")
+        self._remove_jobs(key)
         dropped = len(cache.pop(key) or [])
         self.save_data(key="cache", value=self._cache)
         self._log_event("分组清空", f"分组 {key} 已丢弃 {dropped} 条未发送消息")
@@ -616,10 +667,12 @@ class NotifyExt(_PluginBase):
                                "非数字按 0（拦截）处理",
                           persistent_hint=True),
                     field(4, "VSwitch", f"{prefix}.entity_mode",
-                          "同影视同集/季才合并",
+                          "同影视同季才合并",
                           color="primary",
-                          hint="实体聚合：按「年份+季集」判定同一影视，"
-                               "避免不同剧同集被误合",
+                          hint="实体聚合：按「年份+季+片名」判定同一影视，同季多集会合并。"
+                               "下载侧片名优先取正文「描述：」字段（缺则用「种子：」行片名），"
+                               "入库侧取标题片名；种子为英文名而入库为中文名时不合并"
+                               "（宁可少合不错合）",
                           persistent_hint=True),
                 ],
             },
@@ -697,7 +750,7 @@ class NotifyExt(_PluginBase):
                 action_text = "聚合后发送" if rule.get("action") == ACTION_AGGREGATE else "直接拦截"
                 suffix = f"；{action_text} · 等待 {rule.get('wait_minutes')} 分钟"
                 if rule.get("entity_mode"):
-                    suffix += " · 实体聚合（同影视同集/季）"
+                    suffix += " · 实体聚合（同影视同季）"
                 rule_rows.append(
                     {
                         "component": "VRow",
@@ -770,12 +823,31 @@ class NotifyExt(_PluginBase):
                 remain_text = f"剩余约 {max(1, int((deadline - now) / 60) + 1)} 分钟"
             else:
                 remain_text = "待发送"
+            # 实体组有下载时显示 6 小时兜底剩余时间
+            download_ts = [
+                item.get("ts") or 0
+                for item in messages
+                if isinstance(item, dict) and item.get("kind") == "download"
+            ]
+            if any(download_ts):
+                left = int(min(t for t in download_ts if t) + TIMEOUT_HOURS * 3600 - now)
+                remain_text += (
+                    f"｜兜底剩余 {left // 3600} 小时 {left % 3600 // 60} 分"
+                    if left > 0
+                    else "｜兜底已到期"
+                )
             preview: List[dict] = []
             for item in messages:
                 if not isinstance(item, dict):
                     continue
                 text = " ".join((item.get("text") or "").split())[:80]
                 line = f"{item.get('time')}｜{item.get('title') or '-'}"
+                if item.get("kind") == "download":
+                    line += "｜[下载]"
+                elif item.get("kind") == "library":
+                    line += "｜[入库]"
+                if item.get("pushed"):
+                    line += "（已推送）"
                 if text:
                     line += f"｜{text}"
                 preview.append(
@@ -1021,6 +1093,9 @@ class NotifyExt(_PluginBase):
         """
         判断消息是否命中规则。
 
+        标题正则只查标题；正文正则先查正文、未命中再查标题
+        （MoviePilot 模板「已入库」等标记只在标题，仅查正文会漏消息）。
+
         :param rule: 规则配置
         :param message: 待判断消息
         :return: 全部条件满足时返回 True
@@ -1033,23 +1108,26 @@ class NotifyExt(_PluginBase):
             return False
         if not NotifyExt._match_pattern(rule.get("title_pattern"), message.title):
             return False
-        if not NotifyExt._match_pattern(rule.get("text_pattern"), message.text):
+        # 正文正则在正文未命中时再查标题：MoviePilot 默认模板里
+        # 「已入库」等标记只出现在标题（正文是「类型：…」），仅查正文会漏掉入库消息
+        if not NotifyExt._match_pattern(rule.get("text_pattern"), message.text, message.title):
             return False
         return True
 
     @staticmethod
-    def _match_pattern(pattern: Optional[str], value: Optional[str]) -> bool:
+    def _match_pattern(pattern: Optional[str], *values: Optional[str]) -> bool:
         """
-        按正则匹配单个字段，未配置正则时视为通过；非法正则不会命中，避免拦截正常消息。
+        按正则匹配一个或多个字段（任一命中即通过），未配置正则时视为通过；
+        非法正则不会命中，避免拦截正常消息。
 
         :param pattern: 正则表达式
-        :param value: 待匹配文本
+        :param values: 待匹配文本（按顺序查找，任一命中即返回 True）
         :return: 命中或未配置时返回 True
         """
         if not pattern:
             return True
         try:
-            return bool(re.search(pattern, value or ""))
+            return any(re.search(pattern, value or "") for value in values)
         except re.error as err:
             logger.warning(f"通知扩展：正则 {pattern} 无效，已跳过该条件：{err}")
             return False
@@ -1064,8 +1142,8 @@ class NotifyExt(_PluginBase):
         返回规则的聚合分组键。
 
         普通规则按规则唯一 id 分组（避免重名规则互相串组）；
-        开启实体聚合的规则再追加「年份+季集」实体键，保证只有
-        同一影视同一集/季的消息才会合并。
+        开启实体聚合的规则再追加「年份+季+片名」实体键，保证只有
+        同一年份同一季同名片名的消息才会合并。
 
         :param rule: 命中的规则
         :param message: 待聚合消息（实体模式下用于提取实体键）
@@ -1077,42 +1155,105 @@ class NotifyExt(_PluginBase):
         return rule_id
 
     @classmethod
-    def _entity_key(cls, message: Message) -> str:
+    def _msg_kind(cls, message: Message) -> str:
         """
-        从消息中提取影视实体键（年份 + 季/集）。
+        判定消息种类：``download``（开始下载）或 ``library``（已入库）。
 
-        判定顺序：SxxExx（精确到集）→ 仅 Sxx（整季）→ 标题归一化兜底
-        （兜底时只有标题一致的消息才会合并，宁可少合不错合）。
+        :param message: 待判定的消息
+        :return: ``download`` 或 ``library``
+        """
+        return cls._kind_of(message.title, message.text)
+
+    @classmethod
+    def _extract_meta(cls, message: Message) -> Tuple[str, str, str, List[int]]:
+        """
+        从消息中提取实体元信息（片名 / 年份 / 季 / 集号列表）。
+
+        - 片名：下载侧优先取正文「描述：」字段，缺则取「种子：」行片名前缀，
+          再缺用标题归一化兜底；入库侧取标题中年份/季集/「已入库」之前的段；
+        - 年份：全文首个年份（下载消息种子年份排在发布时间之前，优先命中种子）；
+        - 季：正文 ``SxxExx`` 优先、``Sxx`` 兜底，缺省 ``01``（两侧同缺省才相等）；
+        - 集：``SxxExx`` 优先，下载侧缺则用「第N集」兜底，取全部命中。
 
         :param message: 待提取的消息
-        :return: 形如 ``2026-S01E14``、``S02`` 或 ``T<归一化标题>`` 的实体键
+        :return: ``(片名, 年份, 季, 集号列表)``，提取不到的项为空串/空列表
         """
-        text = f"{message.title or ''} {message.text or ''}"
-        match = SEASON_EP_RE.search(text)
-        if match:
-            entity = f"S{int(match.group(1)):02d}E{int(match.group(2)):02d}"
-        else:
-            season_only = SEASON_RE.search(text)
-            if not season_only:
-                normalized = TITLE_NORM_RE.sub("", (message.title or "").lower())
-                return f"T{normalized[:40]}" if normalized else "T-"
-            entity = f"S{int(season_only.group(1)):02d}"
-        year = YEAR_RE.search(text)
-        if year:
-            entity = f"{year.group(0)}-{entity}"
-        return entity
+        title = message.title or ""
+        text = f"{title}\n{message.text or ''}"
+        kind = cls._msg_kind(message)
+        # ---- 片名 ----
+        show_title = ""
+        if kind == "download":
+            desc = DESC_TITLE_RE.search(message.text or "")
+            if desc:
+                show_title = desc.group(1).strip()
+            if not show_title:
+                seed = SEED_RE.search(message.text or "")
+                if seed:
+                    show_title = seed.group(1).strip()
+        if not show_title:
+            # 入库标题：「尚公主 (2026) S01 E14 已入库」→ 取 (年份)/季集/已入库 之前
+            normalized = re.split(
+                r"\s*[（(](?:19|20)\d{2}[）)]|\s+S\s*\d{1,2}(?=[Ee]\d|\s|已|$)|\s*已入库",
+                title,
+                maxsplit=1,
+            )[0]
+            show_title = normalized.strip()
+        # ---- 年份 ----
+        year_match = YEAR_RE.search(text)
+        year = year_match.group(0) if year_match else ""
+        # ---- 季（SxxExx 优先：下载侧只有 ``S01E14`` 连写形式）----
+        season_match = SEASON_EP_RE.search(text) or SEASON_RE.search(text)
+        season = f"{int(season_match.group(1)):02d}" if season_match else "01"
+        # ---- 集号（可能多个，如 S01E14-E15）----
+        eps: List[int] = []
+        for match in SEASON_EP_RE.finditer(text):
+            ep = int(match.group(2))
+            if ep not in eps:
+                eps.append(ep)
+        if not eps:
+            for match in CN_EP_RE.finditer(text):
+                ep = int(match.group(1))
+                if ep not in eps:
+                    eps.append(ep)
+        return show_title, year, season, eps
+
+    @classmethod
+    def _entity_key(cls, message: Message) -> str:
+        """
+        从消息中提取影视实体键：``<年份>-S<季>-<片名归一化>``。
+
+        同年份、同季、同片名的消息才会归入一组（同影视同季多集合并）；
+        片名提取不到时回退按归一化标题（宁可少合不错合），
+        年份缺失记 ``0000``（两侧同缺失才相等）。
+
+        :param message: 待提取的消息
+        :return: 形如 ``2026-S01-尚公主`` 的实体键
+        """
+        show_title, year, season, _ = cls._extract_meta(message)
+        normalized = TITLE_NORM_RE.sub("", (show_title or message.title or "").lower())
+        if not normalized:
+            normalized = "t" + TITLE_NORM_RE.sub("", (message.title or "").lower())
+        return f"{year or '0000'}-S{season}-{normalized[:40] or '-'}"
 
     def _enqueue(self, rule: Dict[str, Any], message: Message) -> None:
         """
         把消息加入聚合分组，并排定该组的发送任务。
 
-        时间窗口以组内首条消息为准固定下来：组非空时不重复注册任务，
+        普通规则：时间窗口以组内首条消息为准固定，组非空时不重复注册任务，
         避免消息持续到达时任务被反复重排导致窗口无限后推。
+
+        实体聚合规则（``entity_mode``）：走静默窗口状态机——每条新消息都会
+        重置静默计时（先 remove 旧任务再 add），并维护「首条下载起 6 小时」
+        的兜底告警任务；下载与入库集号凑齐（D ⊆ L）时立即合并发送。
 
         :param rule: 命中的规则
         :param message: 待聚合消息
         """
         key = self._rule_key(rule, message)
+        if rule.get("entity_mode"):
+            self._enqueue_entity(rule, key, message)
+            return
         wait = int(rule.get("wait_minutes") or 0)
         snapshot = message.model_copy(deep=True).model_dump(mode="python")
         group = self._cache.setdefault(key, [])
@@ -1162,17 +1303,294 @@ class NotifyExt(_PluginBase):
             logger.warning(f"通知扩展：聚合任务注册失败，将立即发送分组 {key}")
             self._flush_group(key)
 
-    def _flush_group(self, key: str) -> None:
+    def _enqueue_entity(self, rule: Dict[str, Any], key: str, message: Message) -> None:
         """
-        发送并清空一个聚合分组。
+        实体聚合入组：写入带种类/集号的条目，先判入库齐，再重置静默窗口。
+
+        判定顺序：
+        1. 入库齐（D ⊆ L 且有未推送的匹配入库）→ 立即合并发送，不等静默；
+        2. 未齐 → 重置静默窗口（remove 旧任务再 add），组内有下载则维持
+           「首条下载起 6 小时」兜底任务。
+
+        :param rule: 命中的规则
+        :param key: 聚合分组键
+        :param message: 待聚合消息
+        """
+        wait = int(rule.get("wait_minutes") or 0)
+        kind = self._msg_kind(message)
+        _, _, _, eps = self._extract_meta(message)
+        now = time.time()
+        snapshot = message.model_copy(deep=True).model_dump(mode="python")
+        group = self._cache.setdefault(key, [])
+        group.append(
+            {
+                "title": message.title,
+                "text": message.text,
+                "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "ts": now,
+                "kind": kind,
+                "eps": eps,
+                "pushed": False,
+                # 静默截止时间：每条新消息重置，供插件重启后恢复任务
+                "deadline": now + wait * 60,
+                "payload": snapshot,
+            }
+        )
+        self.save_data(key="cache", value=self._cache)
+        kind_label = "下载" if kind == "download" else "入库"
+        ep_label = "、".join(f"E{ep}" for ep in eps) or "集号未知"
+        rule_name = rule.get("name") or "未命名规则"
+        _, _, entity = key.partition("@")
+        group_label = f"{rule_name} / {entity}" if entity else rule_name
+        self._log_event(
+            "聚合入组",
+            f"规则「{rule_name}」分组「{group_label}」｜{kind_label} {ep_label}"
+            f"｜{self._message_summary(message)}｜组内 {len(group)} 条，"
+            f"静默 {wait} 分钟（每条新消息重置窗口）",
+        )
+        # 下载与入库集号凑齐 → 立即合并发送，不再等静默
+        if self._try_pair(key, wait):
+            return
+        # 未齐 → 重置静默窗口并维护 6 小时兜底任务
+        self._schedule_entity_jobs(key, wait)
+
+    def _job_id(self, key: str, suffix: str = "") -> str:
+        """拼装分组对应的宿主任务 id（兜底任务追加 ``#to`` 后缀）。"""
+        return f"{self.plugin_config_prefix}{key}{suffix}"
+
+    def _remove_jobs(self, key: str, include_timeout: bool = True) -> None:
+        """
+        移除分组的宿主任务。宿主同 id 重复注册语义未知，一律先 remove 再 add。
 
         :param key: 聚合分组键
+        :param include_timeout: 是否一并移除 6 小时兜底任务
         """
+        remove_plugin_once_job(self.__class__.__name__, self._job_id(key))
+        if include_timeout:
+            remove_plugin_once_job(
+                self.__class__.__name__, self._job_id(key, TO_JOB_SUFFIX)
+            )
+
+    def _schedule_entity_jobs(self, key: str, wait: int) -> None:
+        """
+        （重）排实体组的静默任务与 6 小时兜底任务。
+
+        - 静默任务：先 remove 再 add，窗口从现在起重算——每条新消息到达即重置；
+        - 兜底任务：以组内**首条下载**的时间为基准 +6 小时，重复排定不会后推；
+        - 静默任务注册失败时立即按静默逻辑处理该组，不丢消息。
+
+        :param key: 聚合分组键
+        :param wait: 规则静默等待分钟数
+        """
+        group = self._cache.get(key) or []
+        if not group:
+            self._drop_group(key)
+            return
+        now = time.time()
+        deadline = now + wait * 60
+        for item in group:
+            item["deadline"] = deadline
+        # ---- 静默任务：remove 后重新 add = 窗口重置 ----
+        remove_plugin_once_job(self.__class__.__name__, self._job_id(key))
+        scheduled = add_plugin_once_job(
+            plugin_id=self.__class__.__name__,
+            job_id=self._job_id(key),
+            func=self._flush_group,
+            name=f"{self.plugin_name} 聚合发送 {key}",
+            delay_seconds=max(1, wait * 60),
+            func_kwargs={"key": key, "mode": "silent"},
+        )
+        # ---- 6 小时兜底：仅组内有下载时维持，基准为首条下载时间 ----
+        remove_plugin_once_job(
+            self.__class__.__name__, self._job_id(key, TO_JOB_SUFFIX)
+        )
+        download_ts = [
+            item.get("ts") or 0
+            for item in group
+            if item.get("kind") == "download"
+        ]
+        if any(download_ts):
+            add_plugin_once_job(
+                plugin_id=self.__class__.__name__,
+                job_id=self._job_id(key, TO_JOB_SUFFIX),
+                func=self._flush_group,
+                name=f"{self.plugin_name} 下载入库兜底 {key}",
+                delay_seconds=max(
+                    1, int(min(t for t in download_ts if t) + TIMEOUT_HOURS * 3600 - now)
+                ),
+                func_kwargs={"key": key, "mode": "timeout"},
+            )
+        self.save_data(key="cache", value=self._cache)
+        if not scheduled:
+            logger.warning(f"通知扩展：静默任务注册失败，立即按静默逻辑处理分组 {key}")
+            self._flush_group(key, mode="silent")
+
+    def _drop_group(self, key: str) -> None:
+        """清空并遗忘一个聚合分组，同时移除其全部任务。"""
+        self._cache.pop(key, None)
+        self.save_data(key="cache", value=self._cache)
+        self._remove_jobs(key)
+
+    @staticmethod
+    def _kind_of(title: Optional[str], text: Optional[str]) -> str:
+        """
+        按文本标记判定消息种类（标题+正文合并判断）：含「已入库」→ ``library``；
+        否则含「种子：」→ ``download``；都未命中兜底 ``download``。
+
+        :param title: 消息标题
+        :param text: 消息正文
+        :return: ``download`` 或 ``library``
+        """
+        combined = f"{title or ''}\n{text or ''}"
+        if "已入库" in combined:
+            return "library"
+        if re.search(r"种子[：:]", combined):
+            return "download"
+        return "download"
+
+    @staticmethod
+    def _eps_of(title: Optional[str], text: Optional[str]) -> List[int]:
+        """从标题+正文中提取全部集号（``SxxExx`` 优先，「第N集」兜底）。"""
+        combined = f"{title or ''}\n{text or ''}"
+        eps: List[int] = []
+        for match in SEASON_EP_RE.finditer(combined):
+            ep = int(match.group(2))
+            if ep not in eps:
+                eps.append(ep)
+        if not eps:
+            for match in CN_EP_RE.finditer(combined):
+                ep = int(match.group(1))
+                if ep not in eps:
+                    eps.append(ep)
+        return eps
+
+    @staticmethod
+    def _range_text(eps: List[int]) -> str:
+        """
+        把集号列表渲染成范围文本：连续段合并、非连续枚举。
+
+        :param eps: 集号列表，如 ``[14, 15]``、``[14, 16]``
+        :return: 形如 ``E14-E15`` 或 ``E14、E16`` 的文本
+        """
+        ordered = sorted(set(eps))
+        parts: List[str] = []
+        start = prev = ordered[0]
+        for ep in ordered[1:]:
+            if ep == prev + 1:
+                prev = ep
+                continue
+            parts.append(f"E{start}-E{prev}" if prev > start else f"E{start}")
+            start = prev = ep
+        parts.append(f"E{start}-E{prev}" if prev > start else f"E{start}")
+        return "、".join(parts)
+
+    @staticmethod
+    def _group_state(group: List[Dict[str, Any]]) -> Tuple[List[dict], List[dict], set, set]:
+        """
+        切分组内条目并汇总集号集合。
+
+        :param group: 分组条目列表
+        :return: ``(下载条目, 入库条目, D 集号集合, L 集号集合)``
+        """
+        downloads = [e for e in group if e.get("kind") == "download"]
+        libraries = [e for e in group if e.get("kind") == "library"]
+        d_eps: set = set()
+        for entry in downloads:
+            d_eps.update(entry.get("eps") or [])
+        l_eps: set = set()
+        for entry in libraries:
+            l_eps.update(entry.get("eps") or [])
+        return downloads, libraries, d_eps, l_eps
+
+    def _try_pair(self, key: str, wait: int) -> bool:
+        """
+        入库齐判定：下载集号 D 非空、D ⊆ L 且存在未推送的匹配入库条目时
+        立即合并发送（不再等静默），返回 True。
+
+        - 有未推送下载 → 标题后缀「已下载并入库」；下载全部已推过 → 「入库」；
+        - 正文 = 匹配入库条目正文（单条原样紧跟，多条编号列出）；
+        - 发送后移除匹配入库 + 全部下载条目；多余入库留组按纯入库静默继续；
+        - D ⊆ L 但无未推送入库（乱序边角）→ 不消费下载，交由静默规则处理。
+
+        :param key: 聚合分组键
+        :param wait: 规则静默等待分钟数
+        :return: 已合并发送返回 True
+        """
+        group = self._cache.get(key) or []
+        downloads, libraries, d_eps, l_eps = self._group_state(group)
+        if not downloads or not d_eps or not l_eps or not d_eps.issubset(l_eps):
+            return False
+        matched = [e for e in libraries if set(e.get("eps") or []) & d_eps]
+        unpushed_matched = [e for e in matched if not e.get("pushed")]
+        if not unpushed_matched:
+            # 入库此前已单独推送过：不重复发，也不消费下载（静默规则接管）
+            return False
+        unpushed_downloads = [e for e in downloads if not e.get("pushed")]
+        # 标题：取首条未推送入库的标题，替换集号范围与「已入库」后缀
+        base_title = unpushed_matched[0].get("title") or ""
+        matched_eps: List[int] = []
+        for entry in matched:
+            for ep in entry.get("eps") or []:
+                if ep not in matched_eps:
+                    matched_eps.append(ep)
+        title = base_title
+        if re.search(r"E\s*\d{1,3}", title):
+            title = re.sub(r"E\s*\d{1,3}", self._range_text(matched_eps), title, count=1)
+        suffix = "已下载并入库" if unpushed_downloads else "入库"
+        if "已入库" in title:
+            title = re.sub(r"\s*已入库", suffix, title)
+        else:
+            title = f"{title}{suffix}"
+        # 正文：单条入库正文原样紧跟，多条编号列出
+        if len(unpushed_matched) == 1:
+            body = unpushed_matched[0].get("text") or ""
+        else:
+            body = "\n".join(
+                f"{index}. {entry.get('text') or ''}"
+                for index, entry in enumerate(unpushed_matched, 1)
+            )
+        base_payload = unpushed_matched[0].get("payload") or {}
+        # 发送失败也推进状态（失败已记入插件日志，沿用旧版丢弃语义，避免死组）
+        self._send_payload(
+            key,
+            base_payload,
+            title,
+            body,
+            event="下载入库合并",
+            detail=(
+                f"分组「{title}」｜下载 {len(downloads)} 条"
+                f"（{len(unpushed_downloads)} 条本次合并，其余已推送过），"
+                f"入库匹配 {len(matched)} 条"
+            ),
+        )
+        # 移除匹配入库 + 全部下载条目，多余入库留组
+        remove_ids = {id(e) for e in matched} | {id(e) for e in downloads}
+        group[:] = [e for e in group if id(e) not in remove_ids]
+        if not group:
+            self._drop_group(key)
+            return True
+        self.save_data(key="cache", value=self._cache)
+        # 残留条目为多余入库 → 按纯入库静默继续，下载已消费完，撤掉兜底任务
+        self._schedule_entity_jobs(key, wait)
+        return True
+
+    def _flush_group(self, key: str, mode: str = "silent") -> None:
+        """
+        处理一个聚合分组：普通规则合并发送；实体规则按状态机分派。
+
+        :param key: 聚合分组键
+        :param mode: ``silent``（静默到期）或 ``timeout``（6 小时兜底）
+        """
+        rule = self._rule_by_key(key) or {}
+        if rule.get("entity_mode"):
+            self._flush_entity(key, mode)
+            return
+        # ---- 普通规则：合并组内全部消息（固定窗口语义）----
         messages = self._cache.pop(key, [])
         if not messages:
+            self._remove_jobs(key, include_timeout=False)
             return
         self.save_data(key="cache", value=self._cache)
-        rule = self._rule_by_key(key) or {}
         wait = int(rule.get("wait_minutes") or 0)
         # 分组键形如 <规则id>@<实体键>，合并标题显示规则名与实体
         base, _, entity = key.partition("@")
@@ -1189,23 +1607,262 @@ class NotifyExt(_PluginBase):
             if text:
                 lines.append(f"   {text}")
         merged_text = "\n".join(lines)
-        payload = dict(messages[-1].get("payload") or {})
-        payload["title"] = merged_title
-        payload["text"] = merged_text
+        self._send_payload(
+            key,
+            messages[-1].get("payload") or {},
+            merged_title,
+            merged_text,
+            event="合并发送",
+            detail=f"分组「{merged_title}」｜时间窗口 {window}",
+        )
+
+    def _flush_entity(self, key: str, mode: str = "silent") -> None:
+        """
+        实体组状态机分派（静默到期 / 6 小时兜底）。
+
+        silent 决策树：
+        - 未推送下载 ≥2 → 推下载聚合（条目标已推送，组保留继续等入库）；
+        - 未推送下载 ==1 → 不推，继续等入库（6 小时兜底接管）；
+        - 无下载（纯入库）→ 合并推送入库通知（单条原样 / 多条集号范围合并），清组；
+        - 下载已全推、入库未齐 → 继续等（不重排静默，靠新消息或兜底接管）。
+
+        timeout（硬截止）：
+        - 组内有下载条目 → 推「下载异常」告警（正文附组内下载通知），清组；
+        - 组内只有入库残留 → 降级按 silent 处理。
+
+        :param key: 聚合分组键
+        :param mode: ``silent`` 或 ``timeout``
+        """
+        group = self._cache.get(key) or []
+        if not group:
+            self._drop_group(key)
+            return
+        rule = self._rule_by_key(key) or {}
+        wait = int(rule.get("wait_minutes") or 0)
+        downloads, _, _, _ = self._group_state(group)
+        if mode == "timeout":
+            if downloads:
+                self._push_alert(key, group, downloads)
+                return
+            # 组内只剩入库残留（下载已消费完）→ 降级按静默处理
+        unpushed_downloads = [e for e in downloads if not e.get("pushed")]
+        if len(unpushed_downloads) >= 2:
+            self._push_download_agg(key, unpushed_downloads)
+            return
+        if len(unpushed_downloads) == 1:
+            # 仅 1 条下载：继续等入库，由 6 小时兜底任务接管，不重排静默
+            return
+        if not downloads:
+            # 纯入库：合并推送后清组
+            self._push_library_group(key, group, wait)
+            return
+        # 下载已全部推送、入库未齐 → 继续等待（新入库到达时重置静默）
+        if all(e.get("pushed") for e in group):
+            # 无待处理条目：防御性清理
+            self._drop_group(key)
+
+    def _send_payload(
+        self,
+        key: str,
+        base: Dict[str, Any],
+        title: str,
+        text: str,
+        event: str,
+        detail: str,
+    ) -> bool:
+        """
+        以组内条目的消息快照为底，改写标题/正文后经 ``ChainBase`` 下发。
+
+        :param key: 聚合分组键（用于 source 标记）
+        :param base: 条目的消息 payload 快照
+        :param title: 合并后的标题
+        :param text: 合并后的正文
+        :param event: 插件日志事件名
+        :param detail: 插件日志详情
+        :return: 发送成功返回 True
+        """
+        payload = dict(base or {})
+        payload["title"] = title
+        payload["text"] = text
         payload["image"] = None
         payload["source"] = f"notifyext:{key}"
         try:
             self._passing = True
             ChainBase().post_message(Message(**payload))
-            self._log_event(
-                "合并发送",
-                f"分组「{merged_title}」｜时间窗口 {window}",
-            )
+            self._log_event(event, detail)
+            return True
         except Exception as err:
             logger.error(f"通知扩展：聚合消息发送失败：{err}")
-            self._log_event("发送失败", f"分组「{merged_title}」｜{err}")
+            self._log_event("发送失败", f"分组「{title}」｜{err}")
+            return False
         finally:
             self._passing = False
+
+    def _push_download_agg(self, key: str, downloads: List[Dict[str, Any]]) -> None:
+        """
+        静默到期：推送下载聚合通知，条目标已推送，**组保留**继续等入库。
+
+        标题：种子行片名前缀 + 季集范围（``下载Tigers Sniff the Rose 2026 S01E14-E15``）；
+        缺种子行回退 ``下载 <实体键>``。正文按条目编号列出标题+正文。
+
+        :param key: 聚合分组键
+        :param downloads: 未推送的下载条目列表
+        """
+        eps: List[int] = []
+        for entry in downloads:
+            for ep in entry.get("eps") or []:
+                if ep not in eps:
+                    eps.append(ep)
+        season = self._season_of_entry(downloads[0])
+        seed = SEED_RE.search(downloads[0].get("text") or "")
+        entity = key.partition("@")[2]
+        if seed and eps:
+            title = f"下载{seed.group(1).strip()} S{season}{self._range_text(eps)}"
+        else:
+            title = f"下载 {entity}"
+        lines = ["下载聚合：", ""]
+        for index, entry in enumerate(downloads, 1):
+            lines.append(f"{index}. {entry.get('title') or ''}")
+            text = (entry.get("text") or "").replace("\n", " / ")
+            if text:
+                lines.append(f"   {text}")
+        self._send_payload(
+            key,
+            downloads[-1].get("payload") or {},
+            title,
+            "\n".join(lines),
+            event="下载聚合",
+            detail=f"分组「{title}」｜{len(downloads)} 条下载通知已推送，组保留等待入库",
+        )
+        # 发送失败也推进状态（失败已记入插件日志，沿用旧版丢弃语义，避免死组）
+        for entry in downloads:
+            entry["pushed"] = True
+        self.save_data(key="cache", value=self._cache)
+
+    def _push_library_group(
+        self, key: str, group: List[Dict[str, Any]], wait: int
+    ) -> None:
+        """
+        静默到期且组内无下载：合并推送入库通知后清组。
+
+        - 单条：原样推送原标题/正文；
+        - 多条：标题取首条替换集号范围 + 「已入库」→「入库」
+          （``玉簟秋 (2026) S01 E29-E30入库``），正文编号列出；
+        - 缺集号或标题无集号标记：回退原合并格式（规则名 + 实体 + 共 N 条）。
+
+        :param key: 聚合分组键
+        :param group: 分组条目列表
+        :param wait: 规则静默等待分钟数（回退格式的时间窗口显示）
+        """
+        unpushed = [e for e in group if not e.get("pushed")]
+        if not unpushed:
+            self._drop_group(key)
+            return
+        title = ""
+        body = ""
+        if len(unpushed) == 1:
+            title = unpushed[0].get("title") or ""
+            body = unpushed[0].get("text") or ""
+        else:
+            eps: List[int] = []
+            for entry in unpushed:
+                for ep in entry.get("eps") or []:
+                    if ep not in eps:
+                        eps.append(ep)
+            base_title = unpushed[0].get("title") or ""
+            if (
+                eps
+                and re.search(r"E\s*\d{1,3}", base_title)
+                and "已入库" in base_title
+            ):
+                title = re.sub(
+                    r"E\s*\d{1,3}", self._range_text(eps), base_title, count=1
+                )
+                title = re.sub(r"\s*已入库", "入库", title)
+                body = "\n".join(
+                    f"{index}. {entry.get('text') or ''}"
+                    for index, entry in enumerate(unpushed, 1)
+                )
+            else:
+                # 回退原合并格式（缺集号 / 标题无集号标记）
+                base, _, entity = key.partition("@")
+                rule = self._rule_by_key(key) or {}
+                label = str(rule.get("name") or base)
+                window = (
+                    f"{unpushed[0].get('time')} ~ {unpushed[-1].get('time')}"
+                    f"（{wait} 分钟）"
+                )
+                title = (
+                    f"{label} {entity} 共 {len(unpushed)} 条通知"
+                    if entity
+                    else f"{label} 共 {len(unpushed)} 条通知"
+                )
+                lines = ["聚合通知：", f"时间窗口：{window}", ""]
+                for index, entry in enumerate(unpushed, 1):
+                    lines.append(f"{index}. {entry.get('title') or ''}")
+                    text = (entry.get("text") or "").replace("\n", " / ")
+                    if text:
+                        lines.append(f"   {text}")
+                body = "\n".join(lines)
+        self._send_payload(
+            key,
+            unpushed[-1].get("payload") or {},
+            title,
+            body,
+            event="入库聚合",
+            detail=f"分组「{title}」｜{len(unpushed)} 条入库通知合并推送",
+        )
+        # 发送失败也推进状态（失败已记入插件日志，沿用旧版丢弃语义，避免死组）
+        # 已全部推送 → 清组（组内无下载，直接丢弃含已推送的全部条目）
+        self._drop_group(key)
+
+    def _push_alert(
+        self, key: str, group: List[Dict[str, Any]], downloads: List[Dict[str, Any]]
+    ) -> None:
+        """
+        6 小时兜底：推送「下载异常」告警，正文附组内全部下载通知，随后清组。
+
+        :param key: 聚合分组键
+        :param group: 分组条目列表
+        :param downloads: 组内的下载条目
+        """
+        entity = key.partition("@")[2]
+        title = f"下载异常（{entity}）：长时间未下载完成入库，请检查下载器"
+        lines = ["以下下载通知长时间未等到入库：", ""]
+        for index, entry in enumerate(downloads, 1):
+            lines.append(f"{index}. {entry.get('title') or ''}")
+            text = (entry.get("text") or "").replace("\n", " / ")
+            if text:
+                lines.append(f"   {text}")
+        self._send_payload(
+            key,
+            downloads[-1].get("payload") or {},
+            title,
+            "\n".join(lines),
+            event="兜底告警",
+            detail=(
+                f"分组「{entity}」自首条下载起超过 {TIMEOUT_HOURS} 小时未凑齐入库，"
+                f"附 {len(downloads)} 条下载通知告警"
+            ),
+        )
+        # 发送失败也清组（失败已记入插件日志，避免组无任务挂死）
+        self._drop_group(key)
+
+    @classmethod
+    def _season_of_entry(cls, entry: Dict[str, Any]) -> str:
+        """
+        从缓存条目标题/正文提取季号（供下载聚合标题使用）。
+
+        不重建完整元信息：payload 快照直接 ``Message(**...)`` 有异常风险，
+        且此处只需要季号，缺省 ``01``。
+
+        :param entry: 分组条目
+        :return: 季号字符串
+        """
+        payload = entry.get("payload") or {}
+        text = f"{entry.get('title') or ''}\n{payload.get('text') or entry.get('text') or ''}"
+        match = SEASON_EP_RE.search(text) or SEASON_RE.search(text)
+        return match.group(1) if match else "01"
 
     def _rule_by_key(self, key: str) -> Optional[Dict[str, Any]]:
         """按分组键查找规则（兼容旧版本以规则名作为键的缓存）。"""
@@ -1276,9 +1933,6 @@ class NotifyExt(_PluginBase):
         return rules
 
     def stop_service(self) -> None:
-        """停止服务：清理聚合任务，聚合缓存保留以便恢复。"""
+        """停止服务：清理聚合任务（含 6 小时兜底），聚合缓存保留以便恢复。"""
         for key in list((getattr(self, "_cache", None) or {}).keys()):
-            remove_plugin_once_job(
-                self.__class__.__name__,
-                f"{self.plugin_config_prefix}{key}",
-            )
+            self._remove_jobs(key)
