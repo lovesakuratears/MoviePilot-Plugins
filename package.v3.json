@@ -3,13 +3,14 @@
     "name": "消息通知扩展",
     "description": "拦截设定时间内重复消息、按规则拦截或聚合分发消息（V3 兼容版）。",
     "labels": "工具,消息通知",
-    "version": "3.0.0",
+    "version": "3.1.0",
     "icon": "message_a.png",
     "author": "Attente(原版) / local(V3 适配)",
     "author_url": "https://github.com/wikrin",
     "level": 1,
     "system_version": ">=3.0.0",
     "history": {
+      "v3.1.0": "实体聚合状态机：同影视同季多集的「开始下载」与「已入库」按季级分组聚合，下载/入库集号凑齐立即合并发送，静默窗口每条消息重置（预设 5 分钟），首条下载起 6 小时未入库推「下载异常」兜底告警；下载侧片名优先取「描述：」字段；正文正则未命中时回退匹配标题（修复 MoviePilot 默认模板「已入库」只在标题导致状态机永不触发的问题）。",
       "v3.0.0": "改写为 MoviePilot V3 插件：移除 BackgroundScheduler，聚合改用宿主一次性任务；以 Vuetify JSON 提供多规则编辑（新增/删除按钮）；聚合缓存持久化并在加载时自动恢复。"
     }
   },
@@ -28,6 +29,55 @@
       "v1.0.17": "重大修复：Fastly CDN IP 整段被墙导致 api.themoviedb.org 不可达，改为解析 api.tmdb.org 的 CloudFront IP 替换写入 hosts（CloudFront 边缘节点可承载 api.themoviedb.org 域名且证书合法）；新增 use_cloudfront 开关控制该行为",
       "v1.0.16": "新增Ping健康检查开关：可关闭持续ping，仅每5分钟ping TMDB域名，三域名全不通才触发拉取对比；简化健康检查逻辑（移除重试计数）；通知去重（同标题只发一次）；Hosts段隔离（# TmdbHostUpdaterPlugin标记），防止与其他host修改插件冲突",
       "v1.0.15": "集成 MoviePilot /api/v1/system/nettest API 作为主要连通性检测方式（容器内走应用层，比ping更准确反映hosts生效情况），TCP探测作为fallback"
+    }
+  },
+  "WorkBuddyConnect": {
+    "name": "WorkBuddy连接器",
+    "description": "将 WorkBuddy（国内版）/ WorkBuddy AI（国际版）模型接入 MoviePilot 智能助手：OpenAI 兼容接口、额度查询、每日签到。",
+    "labels": "AI,智能助手",
+    "version": "1.0.4",
+    "icon": "Workbuddy_A.png",
+    "author": "lovesakuratears",
+    "author_url": "https://github.com/lovesakuratears/MoviePilot-Plugins",
+    "system_version": ">=3.0.0",
+    "level": 1,
+    "history": {
+      "v1.0.4": "修复上游 system prompt 渠道校验拦截（400/11128）：system 消息以「You are an AI agent powered by DeepSeek Harness」开头时自动加零宽前缀绕过，避免「请求被拦截」",
+      "v1.0.3": "修复「接入智能助手」区块文字排版：改用表格布局，标签与值各占一列互不挤压",
+      "v1.0.2": "修正插件作者与项目链接为 lovesakuratears/MoviePilot-Plugins",
+      "v1.0.1": "修复详情页按钮文字不显示（VBtn 标签移至顶层 text 字段）；修复各信息区块文字排版错乱（div 改为块级 p 标签）",
+      "v1.0.0": "首个版本：设备授权登录、令牌自动续期、OpenAI 兼容聊天/模型端点、额度查询、每日签到、智能体工具、详情页管理。"
+    }
+  },
+  "OurFreeModel": {
+    "name": "我们的免费模型",
+    "description": "把免费模型车道（OpenCode 免密 / Kilo 免费池）接入智能助手：OpenAI 兼容接口、模型目录、免密免注册。",
+    "labels": "AI,智能助手",
+    "version": "1.0.0",
+    "icon": "Ourfree_A.png",
+    "author": "lovesakuratears",
+    "author_url": "https://github.com/lovesakuratears/MoviePilot-Plugins",
+    "system_version": ">=3.0.0",
+    "level": 1,
+    "history": {
+      "v1.0.0": "首个版本：OpenCode 免密车道与 Kilo 免费池接入、OpenAI 兼容聊天/模型端点、三线协议透明翻译、免密闸门与会话铸造移植、思考强度档位、智能体工具、目录自动刷新。"
+    }
+  },
+  "EnhancedAgent": {
+    "name": "AI助手增强",
+    "description": "为内置 Agent 提供侧边栏全页入口：流式对话、工具卡片与多会话管理。",
+    "labels": "智能助手,Agent",
+    "version": "1.0.2",
+    "icon": "Enhancedagent_A.png",
+    "author": "lovesakuratears",
+    "author_url": "https://github.com/lovesakuratears/MoviePilot-Plugins",
+    "system_version": ">=3.0.0",
+    "level": 1,
+    "release": true,
+    "history": {
+      "v1.0.2": "设置界面修复：vue shared 去 singleton（对齐宿主 shared:['vue','vuetify'] 契约，修复保存不生效/界面异常）；Config 重写为 Vuetify 组件树（官方示例风格，自带标题与关闭钮）；AppPage props 宽松化、布局贴合宿主容器；README 注明侧栏缓存需刷新页面",
+      "v1.0.1": "修复设置页空白：get_form 补 vuetify 兜底表单（启用开关），旧版前端/远程组件加载失败时不再无内容；PostCSS 剔除 vuetify 全局 CSS；Config 补空值防护与 switch 事件",
+      "v1.0.0": "首个版本：侧边栏全页入口、SSE 流式对话（一次性票据鉴权）、工具调用卡片、多会话管理（新建/切换/重命名/删除/停止）。"
     }
   }
 }

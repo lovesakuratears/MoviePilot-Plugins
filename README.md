@@ -30,12 +30,22 @@ MoviePilot 官方插件仓库，也是 MoviePilot 插件市场默认读取的插
 MoviePilot-Plugins/
 ├── plugins/                 # 默认插件目录，通常也是兼容旧版本或通用版本的入口
 ├── plugins.v2/              # V2 专用插件目录
+├── plugins.v3/              # V3 专用插件目录
 ├── icons/                   # 插件图标资源
 ├── package.json             # 默认插件索引；可通过 "v2": true 声明兼容 V2
 ├── package.v2.json          # V2 优先插件索引
+├── package.v3.json          # V3 插件索引
 ├── docs/                    # 开发与维护文档
 └── .github/workflows/       # 发布工作流
 ```
+
+## 本仓库插件
+
+| 插件 | 版本 | 说明 |
+|------|------|------|
+| **NotifyExt** | v3.1.0 | 按正则规则拦截或聚合消息，同影视同季多集下载/入库按状态机合并发送。[详情](./plugins.v3/notifyext/README.md) |
+| **WorkBuddyConnect** | v1.0.4 | 将 WorkBuddy（国内版）/ WorkBuddy AI（国际版）模型接入 MoviePilot 智能助手：OpenAI 兼容接口、额度查询、每日签到、智能体工具。[详情](./plugins.v3/workbuddyconnect/README.md) |
+| **TmdbHostUpdater** | v2.0.0 | 定时从 CheckTMDB 获取最新 TMDB hosts，自动更新系统 hosts 文件，解决 TMDB 无法访问问题。 |
 
 ## 版本与加载规则
 
