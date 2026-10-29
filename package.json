@@ -6,6 +6,8 @@
     "version": "2.4.4",
     "icon": "signin.png",
     "author": "thsrite",
+    "author_url": "https://github.com/thsrite",
+    "plugin_readme": "https://github.com/lovesakuratears/MoviePilot-Plugins/blob/main/plugins.v2/autosignin/README.md",
     "level": 2,
     "history": {
       "v2.4.4": "增加保号风险提示",
@@ -100,6 +102,8 @@
     "version": "1.9.1",
     "icon": "douban.png",
     "author": "jxxghp",
+    "author_url": "https://github.com/jxxghp",
+    "plugin_readme": "https://github.com/lovesakuratears/MoviePilot-Plugins/blob/main/plugins.v2/doubansync/README.md",
     "level": 2,
     "history": {
       "v1.9.1": "修复版本兼容问题",
@@ -145,6 +149,8 @@
     "version": "1.9.1",
     "icon": "movie.jpg",
     "author": "jxxghp",
+    "author_url": "https://github.com/jxxghp",
+    "plugin_readme": "https://github.com/lovesakuratears/MoviePilot-Plugins/blob/main/plugins.v2/doubanrank/README.md",
     "level": 2,
     "history": {
       "v1.9.1": "优化媒体类型的判断处理",
@@ -472,6 +478,8 @@
     "version": "1.1",
     "icon": "clean.png",
     "author": "thsrite",
+    "author_url": "https://github.com/thsrite",
+    "plugin_readme": "https://github.com/lovesakuratears/MoviePilot-Plugins/blob/main/plugins.v2/autoclean/README.md",
     "level": 2
   },
   "InvitesSignin": {
@@ -482,7 +490,6 @@
     "icon": "invites.png",
     "author": "thsrite",
     "level": 2,
-    "release": true,
     "history": {
       "v2.0.4": "切换药丸真实签到接口并校验站点实时签到状态，修复失败误报成功问题",
       "v2.0.3": "增加启用浏览器仿真功能发送请求",
@@ -1095,6 +1102,8 @@
     "version": "0.1.13",
     "icon": "airecognizerenhancer.png",
     "author": "liuyuexi1987",
+    "author_url": "https://github.com/liuyuexi1987",
+    "plugin_readme": "https://github.com/lovesakuratears/MoviePilot-Plugins/blob/main/plugins.v2/airecognizerenhancer/README.md",
     "level": 1,
     "v2": true,
     "history": {
@@ -1111,6 +1120,8 @@
     "version": "0.3.1",
     "icon": "agentresourceofficer.png",
     "author": "liuyuexi1987",
+    "author_url": "https://github.com/liuyuexi1987",
+    "plugin_readme": "https://github.com/lovesakuratears/MoviePilot-Plugins/blob/main/plugins.v2/agentresourceofficer/README.md",
     "level": 1,
     "v2": true,
     "history": {

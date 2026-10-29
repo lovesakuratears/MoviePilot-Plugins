@@ -7,6 +7,7 @@
     "icon": "message_a.png",
     "author": "Attente(原版) / local(V3 适配)",
     "author_url": "https://github.com/wikrin",
+    "plugin_readme": "https://github.com/lovesakuratears/MoviePilot-Plugins/blob/main/plugins.v3/notifyext/README.md",
     "level": 1,
     "system_version": ">=3.0.0",
     "history": {
@@ -22,6 +23,7 @@
     "icon": "hosts.png",
     "author": "lovesakuratears",
     "author_url": "https://github.com/lovesakuratears/MoviePilot-Plugins",
+    "plugin_readme": "https://github.com/lovesakuratears/MoviePilot-Plugins/blob/main/plugins.v3/tmdbhostupdater/README.md",
     "system_version": ">=3.0.0",
     "level": 1,
     "history": {
@@ -39,6 +41,7 @@
     "icon": "Workbuddy_A.png",
     "author": "lovesakuratears",
     "author_url": "https://github.com/lovesakuratears/MoviePilot-Plugins",
+    "plugin_readme": "https://github.com/lovesakuratears/MoviePilot-Plugins/blob/main/plugins.v3/workbuddyconnect/README.md",
     "system_version": ">=3.0.0",
     "level": 1,
     "history": {
@@ -57,6 +60,7 @@
     "icon": "Ourfree_A.png",
     "author": "lovesakuratears",
     "author_url": "https://github.com/lovesakuratears/MoviePilot-Plugins",
+    "plugin_readme": "https://github.com/lovesakuratears/MoviePilot-Plugins/blob/main/plugins.v3/ourfreemodel/README.md",
     "system_version": ">=3.0.0",
     "level": 1,
     "history": {
@@ -71,6 +75,7 @@
     "icon": "Enhancedagent_A.png",
     "author": "lovesakuratears",
     "author_url": "https://github.com/lovesakuratears/MoviePilot-Plugins",
+    "plugin_readme": "https://github.com/lovesakuratears/MoviePilot-Plugins/blob/main/plugins.v3/enhancedagent/README.md",
     "system_version": ">=3.0.0",
     "level": 1,
     "release": true,

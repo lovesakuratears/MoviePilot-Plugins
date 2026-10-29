@@ -7,6 +7,7 @@
     "icon": "hosts.png",
     "author": "lovesakuratears",
     "author_url": "https://github.com/lovesakuratears/MoviePilot-Plugins",
+    "plugin_readme": "https://github.com/lovesakuratears/MoviePilot-Plugins/blob/main/plugins.v2/tmdbhostupdater/README.md",
     "level": 1,
     "history": {
       "v1.0.0": "初始版本，定时从CheckTMDB获取TMDB hosts并自动更新系统hosts文件，支持IPv4/IPv6、GitHub镜像、手动更新",
@@ -38,6 +39,7 @@
     "icon": "douban.png",
     "author": "lovesakuratears",
     "author_url": "https://github.com/lovesakuratears/MoviePilot-Plugins",
+    "plugin_readme": "https://github.com/lovesakuratears/MoviePilot-Plugins/blob/main/plugins.v2/subscriptionreminder/README.md",
     "level": 1,
     "history": {
       "v1.0.6": "TMDB季信息查询以订阅季为准（优先查询订阅指定季号/tmdb/{tmdbid}/{season}，再回退全部季列表）；历史记录卡片支持点击编辑（VDialog弹窗表单，允许手动修改标题/类型/年份/日期/海报/链接/分类/来源/媒体库状态等全部字段）；新增edit_history API端点",
@@ -57,6 +59,7 @@
     "icon": "douban.png",
     "author": "lovesakuratears",
     "author_url": "https://github.com/lovesakuratears/MoviePilot-Plugins",
+    "plugin_readme": "https://github.com/lovesakuratears/MoviePilot-Plugins/blob/main/plugins.v2/doubanupcoming/README.md",
     "level": 1,
     "history": {
       "v1.9.7": "修复豆瓣图片URL防盗链导致飞书通知/首页UI无法显示海报：_get_best_image_url改为TMDB海报>豆瓣图片>占位图；__send_douban_notification绝不发送豆瓣图片URL；豆瓣想看强制获取TMDB海报而非依赖RSS豆瓣图片；__refresh_missing_images也刷新有豆瓣图片但无TMDB海报的条目",
