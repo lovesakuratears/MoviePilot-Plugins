@@ -125,8 +125,8 @@ class NotifyExt(_PluginBase):
     plugin_icon = "message_a.png"
     plugin_version = "3.1.0"
     plugin_label = "工具,消息通知"
-    plugin_author = "Attente(原版) / local(V3 适配)"
-    author_url = "https://github.com/wikrin"
+    plugin_author = "Attente(原版) / lovesakuratears(改)"
+    author_url = "https://github.com/lovesakuratears"
     plugin_config_prefix = "notifyext_"
     plugin_order = 5
     auth_level = 1
