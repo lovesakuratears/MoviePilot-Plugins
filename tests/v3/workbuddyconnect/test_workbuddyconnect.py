@@ -614,6 +614,48 @@ class TestCredentialStoreRecovery(unittest.IsolatedAsyncioTestCase):
                 await store.refresh_after_unauthorized("old-at")
             self.assertIsNotNone(store.current())
 
+    async def test_cross_thread_single_flight(self):
+        """主事件循环与预热/调度线程同时 401 时只刷新一次。"""
+        import asyncio
+        import concurrent.futures
+
+        calls = []
+
+        async def refresh(credential):
+            calls.append(credential.refresh_token)
+            await asyncio.sleep(0.05)
+            return {"accessToken": "new-at", "refreshToken": "rt-2", "expiresInSec": 3600}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._make_store(tmp, refresh)
+
+            def worker():
+                return asyncio.run(store.refresh_after_unauthorized("old-at"))
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(pool.map(lambda _: worker(), range(4)))
+            self.assertEqual({item.access_token for item in results}, {"new-at"})
+            self.assertEqual(calls, ["rt-1"])
+
+    async def test_revoked_error_adopts_newer_credential(self):
+        """刷新报 12153 时若磁盘上已有别处换新的凭据，应直接采用而不是清空。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._make_store(tmp, None)
+
+            async def refresh(credential):
+                store.save(auth.WorkBuddyCredential(
+                    access_token="at-from-other", refresh_token="rt-new",
+                    expires_at_ms=int(time.time() * 1000) + 3600_000,
+                    domain="copilot.tencent.com", uid="u-1", region="cn",
+                ))
+                raise RuntimeError(
+                    "12153: refresh token failed:idsvc token: invalid_grant: refresh token revoked")
+
+            store._refresh_func = refresh
+            refreshed = await store.refresh_after_unauthorized("old-at")
+            self.assertEqual(refreshed.access_token, "at-from-other")
+            self.assertEqual(store.current().refresh_token, "rt-new")
+
 
 class TestCatalogStore(unittest.TestCase):
     """目录缓存降级链。"""

@@ -37,7 +37,7 @@
     "name": "WorkBuddy连接器",
     "description": "将 WorkBuddy（国内版）/ WorkBuddy AI（国际版）模型接入 MoviePilot 智能助手：OpenAI 兼容接口、额度查询、每日签到。",
     "labels": "AI,智能助手",
-    "version": "1.0.6",
+    "version": "1.0.8",
     "icon": "Workbuddy_A.png",
     "author": "lovesakuratears",
     "author_url": "https://github.com/lovesakuratears/MoviePilot-Plugins",
@@ -45,6 +45,8 @@
     "system_version": ">=3.0.0",
     "level": 1,
     "history": {
+      "v1.0.8": "修复多事件循环/多线程并发刷新 refreshToken 导致令牌重用被上游吊销 12153 的问题：令牌刷新改为进程内跨线程互斥单飞；刷新报吊销时先检查磁盘是否已有别处换新的凭据，避免误清；新增令牌刷新与 401 续期日志便于排查",
+      "v1.0.7": "修复详情页登录状态等提示文案被裁切、卡片出现大片空白的排版问题：VAlert 改用插槽内 div 承载 HTML，保留正常换行与宽度约束",
       "v1.0.6": "处理同一账号多端登录互顶导致的 401/12153：上游 401 时强制续期令牌并重试一次（聊天/目录/额度/签到）；刷新令牌被吊销时清除失效凭据并在详情页提示重新登录，错误信息不再透出网关 HTML 页",
       "v1.0.5": "修复详情页操作按钮报错「服务器返回了无效响应」：管理端点改为返回宿主标准 {success, message, data} 响应结构",
       "v1.0.4": "修复上游 system prompt 渠道校验拦截（400/11128）：system 消息以「You are an AI agent powered by DeepSeek Harness」开头时自动加零宽前缀绕过，避免「请求被拦截」",

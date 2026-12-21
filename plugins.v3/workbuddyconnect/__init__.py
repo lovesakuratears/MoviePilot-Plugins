@@ -250,7 +250,7 @@ class WorkBuddyConnect(_PluginBase):
     plugin_name = "WorkBuddy连接器"
     plugin_desc = "将 WorkBuddy（国内版）/ WorkBuddy AI（国际版）模型接入智能助手：OpenAI 兼容接口、额度查询、每日签到。"
     plugin_icon = "Workbuddy_A.png"
-    plugin_version = "1.0.6"
+    plugin_version = "1.0.8"
     plugin_author = "lovesakuratears"
     author_url = "https://github.com/lovesakuratears/MoviePilot-Plugins"
     plugin_config_prefix = "workbuddyconnect_"
@@ -364,8 +364,14 @@ class WorkBuddyConnect(_PluginBase):
         return variant_for_region(REGION_GLOBAL).fallback_app_version()
 
     async def _refresh_credential(self, credential: WorkBuddyCredential) -> Dict[str, Any]:
-        """令牌刷新回调（CredentialStore 按需调用）。"""
-        return await self._upstream.refresh_token(credential)
+        """令牌刷新回调（CredentialStore 按需调用）；记录脱敏后的刷新结果便于排查。"""
+        try:
+            outcome = await self._upstream.refresh_token(credential)
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"WorkBuddy 令牌刷新失败：{error}")
+            raise
+        logger.info("WorkBuddy 令牌刷新成功")
+        return outcome
 
     def _set_session_notice(self, message: str) -> None:
         """记录会话失效原因并清掉额度缓存，供详情页提示。"""
@@ -382,6 +388,7 @@ class WorkBuddyConnect(_PluginBase):
 
     async def _refresh_after_unauthorized(self, credential: WorkBuddyCredential) -> WorkBuddyCredential:
         """上游 401 时强制续期一次；若刷新令牌也被吊销则清凭据并提示重新登录。"""
+        logger.info("WorkBuddy 上游返回 401，触发令牌续期并重试")
         try:
             refreshed = await self._store.refresh_after_unauthorized(credential.access_token)
         except SessionRevokedError as error:
@@ -1198,6 +1205,25 @@ class WorkBuddyConnect(_PluginBase):
             f"<table style='border-collapse:collapse;width:100%'>{guide_items}</table>"
         )
 
+        def alert(kind: str, content: str) -> dict:
+            """
+            宿主页面渲染器对带 `html` 的组件是直接把 innerHTML 写到组件根节点的；
+            若直接写在 VAlert 上会破坏 Vuetify 内部的 .v-alert__content 包裹层，
+            导致内容落在网格列里不换行、溢出裁切。这里改为 VAlert 的默认插槽放
+            一个原生 div 承载 HTML，保留 VAlert 正常结构与换行。
+            """
+            return {
+                "component": "VAlert",
+                "props": {"type": kind, "variant": "tonal"},
+                "content": [
+                    {
+                        "component": "div",
+                        "props": {"style": "width:100%;word-break:break-word;overflow-wrap:anywhere;overflow-x:auto"},
+                        "html": content,
+                    },
+                ],
+            }
+
         def button(text: str, path: str, method: str = "POST", params: Optional[dict] = None,
                    color: str = "primary") -> dict:
             return {
@@ -1221,19 +1247,19 @@ class WorkBuddyConnect(_PluginBase):
         return [
             {"component": "VCard", "props": {"variant": "tonal", "class": "mb-3"}, "content": [
                 {"component": "VCardTitle", "text": "登录状态"},
-                {"component": "VAlert", "props": {"type": login_type, "variant": "tonal"}, "html": login_html},
+                alert(login_type, login_html),
             ]},
             {"component": "VCard", "props": {"variant": "tonal", "class": "mb-3"}, "content": [
                 {"component": "VCardTitle", "text": "额度"},
-                {"component": "VAlert", "props": {"type": "info", "variant": "tonal"}, "html": credits_html},
+                alert("info", credits_html),
             ]},
             {"component": "VCard", "props": {"variant": "tonal", "class": "mb-3"}, "content": [
                 {"component": "VCardTitle", "text": "模型"},
-                {"component": "VAlert", "props": {"type": "info", "variant": "tonal"}, "html": models_html},
+                alert("info", models_html),
             ]},
             {"component": "VCard", "props": {"variant": "tonal", "class": "mb-3"}, "content": [
                 {"component": "VCardTitle", "text": "接入智能助手"},
-                {"component": "VAlert", "props": {"type": "info", "variant": "tonal"}, "html": guide_html},
+                alert("info", guide_html),
             ]},
             {"component": "VCard", "props": {"variant": "tonal"}, "content": [
                 {"component": "VCardTitle", "text": "操作"},

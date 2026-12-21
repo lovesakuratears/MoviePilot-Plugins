@@ -13,6 +13,7 @@ import json
 import os
 import re
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,11 +24,11 @@ from .protocol import is_session_revoked as protocol_is_session_revoked, realm_o
 # 凭据唯一来源标记
 CREDENTIAL_SOURCE = "login"
 
-# 会话被上游吊销时给用户的统一提示（同一账号多端登录互顶）
+# 会话被上游吊销时给用户的统一提示（同一账号多端登录互顶 / 同一刷新令牌被重复使用）
 SESSION_REVOKED_MESSAGE = (
     "WorkBuddy 登录会话已被上游作废：同一账号在桌面客户端/网页重新登录会顶掉本插件，"
-    "本插件登录也会顶掉桌面客户端。请在本页重新生成登录链接完成授权，"
-    "并避免同一账号同时登录两端"
+    "本插件登录也会顶掉桌面客户端；同一份凭据若被多处同时刷新也会吊销整条令牌链。"
+    "请在本页重新生成登录链接完成授权，并确保该账号只在一端使用"
 )
 
 
@@ -214,7 +215,8 @@ class CredentialStore:
         self._expected_region = expected_region
         self._refresh_func = refresh_func
         self._refresh_margin_ms = refresh_margin_ms
-        self._inflight: Optional[Any] = None
+        # 进程内跨线程/跨事件循环的刷新互斥（插件主循环、预热线程、调度线程会并发使用）
+        self._refresh_lock = threading.Lock()
 
     @property
     def path(self) -> Path:
@@ -289,50 +291,69 @@ class CredentialStore:
             return True
         return time.time() * 1000 + self._refresh_margin_ms >= credential.expires_at_ms
 
+    async def _acquire_refresh_lock(self) -> None:
+        """
+        进程内刷新互斥。插件的主事件循环、预热线程、调度线程各有独立事件循环，
+        不能用绑定单个循环的 asyncio Task 做单飞；用线程锁轮询获取，避免阻塞
+        事件循环，也避免任务取消后锁泄漏。
+        """
+        import asyncio
+        deadline = time.monotonic() + 45.0
+        while not self._refresh_lock.acquire(blocking=False):
+            if time.monotonic() >= deadline:
+                raise TokenRefreshError("等待令牌刷新超时，请稍后重试")
+            await asyncio.sleep(0.05)
+
+    def _adopt_newer(self, credential: WorkBuddyCredential) -> Optional[WorkBuddyCredential]:
+        """磁盘上的凭据已被其它协程/线程/进程换新时，直接采用而不重复刷新。"""
+        latest = self.current()
+        if latest is not None and (
+            latest.access_token != credential.access_token
+            or latest.refresh_token != credential.refresh_token
+        ):
+            return latest
+        return None
+
     async def resolve(self) -> WorkBuddyCredential:
-        """取可用凭据；临期或已过期时刷新（同一时刻只有一个刷新在飞）。"""
+        """取可用凭据；临期或已过期时刷新（跨线程同一时刻只有一个刷新在飞）。"""
         credential = self.current()
         if credential is None:
             raise PermissionError("尚未登录 WorkBuddy；请在插件详情页生成登录链接并完成授权")
         if not self.needs_refresh(credential):
             return credential
-        if self._inflight is None:
-            import asyncio
-            task = asyncio.ensure_future(self._refresh_now(credential))
-            self._inflight = task
-            try:
-                return await task
-            finally:
-                if self._inflight is task:
-                    self._inflight = None
-        return await self._inflight
+        await self._acquire_refresh_lock()
+        try:
+            credential = self.current()
+            if credential is None:
+                raise PermissionError("尚未登录 WorkBuddy；请在插件详情页生成登录链接并完成授权")
+            if not self.needs_refresh(credential):
+                return credential
+            return await self._refresh_now(credential)
+        finally:
+            self._refresh_lock.release()
 
     async def refresh_after_unauthorized(self, failed_access_token: str = "") -> WorkBuddyCredential:
         """
         上游返回 401 后强制刷新一次令牌（不依赖本地 expiresAt，服务端可提前吊销）。
 
-        单飞：并发 401 共享同一次刷新，避免重复消耗轮换后的 refresh token。
-        若磁盘上的凭据已被其它协程/进程换成新令牌，直接复用。
+        跨线程单飞：并发 401 共享同一次刷新，避免重复消耗轮换后的 refresh token。
+        若磁盘上的凭据已被其它协程/线程/进程换成新令牌，直接复用。
         """
         latest = self.current()
         if latest is None:
             raise PermissionError("登录会话已失效，请重新登录 WorkBuddy")
         if failed_access_token and latest.access_token != failed_access_token:
             return latest
-        if self._inflight is None:
-            import asyncio
-            task = asyncio.ensure_future(self._force_refresh(latest))
-            self._inflight = task
-            try:
-                return await task
-            finally:
-                if self._inflight is task:
-                    self._inflight = None
-        result = await self._inflight
-        if failed_access_token and result.access_token == failed_access_token:
-            # 已有刷新任务返回的仍是失效前的同一令牌：再强制尝试一次（有上限）。
-            return await self._force_refresh(result)
-        return result
+        await self._acquire_refresh_lock()
+        try:
+            latest = self.current()
+            if latest is None:
+                raise PermissionError("登录会话已失效，请重新登录 WorkBuddy")
+            if failed_access_token and latest.access_token != failed_access_token:
+                return latest
+            return await self._force_refresh(latest)
+        finally:
+            self._refresh_lock.release()
 
     def _is_revoked_error(self, error: Exception) -> bool:
         """刷新失败是否属于明确的会话吊销（12153 / invalid_grant 等）。"""
@@ -362,6 +383,9 @@ class CredentialStore:
     async def _force_refresh(self, credential: WorkBuddyCredential) -> WorkBuddyCredential:
         """强制刷新：失败分吊销（清凭据）与暂时故障（保留凭据）两类。"""
         if not credential.refresh_token:
+            newer = self._adopt_newer(credential)
+            if newer is not None:
+                return newer
             self.logout()
             raise SessionRevokedError(SESSION_REVOKED_MESSAGE)
         if self._refresh_func is None:
@@ -370,16 +394,26 @@ class CredentialStore:
             outcome = await self._refresh_func(credential)
         except Exception as error:  # noqa: BLE001
             if self._is_revoked_error(error):
+                # 可能是别处已用同一 RT 换新：先看磁盘上是否已有更新凭据，避免误清
+                newer = self._adopt_newer(credential)
+                if newer is not None:
+                    return newer
                 self.logout()
                 raise SessionRevokedError(SESSION_REVOKED_MESSAGE) from error
             raise TokenRefreshError(f"令牌自动续期失败：{error}") from error
         if not isinstance(outcome, dict) or not outcome.get("accessToken"):
+            newer = self._adopt_newer(credential)
+            if newer is not None:
+                return newer
             self.logout()
             raise SessionRevokedError(SESSION_REVOKED_MESSAGE)
         return self._persist_refreshed(credential, outcome)
 
     async def _refresh_now(self, credential: WorkBuddyCredential) -> WorkBuddyCredential:
         if not credential.refresh_token:
+            newer = self._adopt_newer(credential)
+            if newer is not None:
+                return newer
             if credential.expires_at_ms > time.time() * 1000 + 30_000:
                 return credential
             self.logout()
@@ -392,12 +426,18 @@ class CredentialStore:
             outcome = await self._refresh_func(credential)
         except Exception as error:  # noqa: BLE001
             if self._is_revoked_error(error):
+                newer = self._adopt_newer(credential)
+                if newer is not None:
+                    return newer
                 self.logout()
                 raise SessionRevokedError(SESSION_REVOKED_MESSAGE) from error
             if credential.expires_at_ms > time.time() * 1000 + 30_000:
                 return credential
             raise PermissionError(f"令牌刷新失败且访问令牌已过期（{error}）；请重新登录") from error
         if not isinstance(outcome, dict) or not outcome.get("accessToken"):
+            newer = self._adopt_newer(credential)
+            if newer is not None:
+                return newer
             self.logout()
             raise SessionRevokedError(SESSION_REVOKED_MESSAGE)
         return self._persist_refreshed(credential, outcome)
