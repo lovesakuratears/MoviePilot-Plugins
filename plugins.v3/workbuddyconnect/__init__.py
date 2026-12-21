@@ -15,6 +15,7 @@ WorkBuddy 连接器（MoviePilot V3 插件）。
     LLM模型名称 如 glm-5.2（详情页可查看完整模型列表）
 """
 
+import html as _html
 import secrets
 import threading
 import time
@@ -128,7 +129,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, StreamingResponse
 
 from . import protocol
-from .auth import CredentialStore, WorkBuddyCredential
+from .auth import CredentialStore, SessionRevokedError, WorkBuddyCredential
 from .catalog import CatalogStore
 from .checkin import WorkBuddyCheckInService
 from .login import WorkBuddyLoginClient
@@ -240,6 +241,7 @@ class StatusResult(BaseModel):
     llmBaseUrl: str = ""
     llmApiKey: str = ""
     defaultModel: Optional[str] = None
+    sessionNotice: Optional[str] = None
 
 
 class WorkBuddyConnect(_PluginBase):
@@ -248,7 +250,7 @@ class WorkBuddyConnect(_PluginBase):
     plugin_name = "WorkBuddy连接器"
     plugin_desc = "将 WorkBuddy（国内版）/ WorkBuddy AI（国际版）模型接入智能助手：OpenAI 兼容接口、额度查询、每日签到。"
     plugin_icon = "Workbuddy_A.png"
-    plugin_version = "1.0.5"
+    plugin_version = "1.0.6"
     plugin_author = "lovesakuratears"
     author_url = "https://github.com/lovesakuratears/MoviePilot-Plugins"
     plugin_config_prefix = "workbuddyconnect_"
@@ -275,6 +277,8 @@ class WorkBuddyConnect(_PluginBase):
     _credits_cache: Optional[Dict[str, Any]] = None
     _credits_cached_at: float = 0.0
     _last_checkin: Optional[Dict[str, Any]] = None
+    _session_notice: str = ""
+    _last_credits_error: str = ""
 
     # ==================================================================
     # 生命周期
@@ -313,9 +317,12 @@ class WorkBuddyConnect(_PluginBase):
         self._upstream = WorkBuddyUpstreamClient(
             chat_identity=self._resolve_chat_identity,
             app_version_getter=self._resolve_app_version,
+            on_unauthorized=self._refresh_after_unauthorized,
         )
         self._checkin_service = WorkBuddyCheckInService()
         self._catalog = CatalogStore(state_dir, variant.catalog_filename, self._region)
+        self._session_notice = str(self.get_data("session_notice") or "")
+        self._last_credits_error = ""
 
         # 恢复重启前挂起的登录尝试（30 分钟内有效）
         self._pending_login = self.get_data("pending_login")
@@ -360,9 +367,40 @@ class WorkBuddyConnect(_PluginBase):
         """令牌刷新回调（CredentialStore 按需调用）。"""
         return await self._upstream.refresh_token(credential)
 
+    def _set_session_notice(self, message: str) -> None:
+        """记录会话失效原因并清掉额度缓存，供详情页提示。"""
+        self._session_notice = message
+        self.save_data("session_notice", message)
+        self._credits_cache = None
+        self._credits_cached_at = 0.0
+
+    def _clear_session_notice(self) -> None:
+        """重新登录或刷新成功后清除会话提示。"""
+        if self._session_notice:
+            self._session_notice = ""
+            self.save_data("session_notice", None)
+
+    async def _refresh_after_unauthorized(self, credential: WorkBuddyCredential) -> WorkBuddyCredential:
+        """上游 401 时强制续期一次；若刷新令牌也被吊销则清凭据并提示重新登录。"""
+        try:
+            refreshed = await self._store.refresh_after_unauthorized(credential.access_token)
+        except SessionRevokedError as error:
+            self._set_session_notice(str(error))
+            raise
+        self._clear_session_notice()
+        return refreshed
+
     async def _resolve_credential(self) -> WorkBuddyCredential:
         """取可用凭据（自动续期）。"""
-        return await self._store.resolve()
+        try:
+            return await self._store.resolve()
+        except SessionRevokedError as error:
+            self._set_session_notice(str(error))
+            raise
+        except PermissionError as error:
+            if self._session_notice and self._session_notice not in str(error):
+                raise PermissionError(f"{self._session_notice}（{error}）") from error
+            raise
 
     # ==================================================================
     # OpenAI 兼容端点（供 MoviePilot 智能助手 LLM_BASE_URL 接入）
@@ -565,15 +603,18 @@ class WorkBuddyConnect(_PluginBase):
 
     async def api_credits_refresh(self) -> Any:
         """强制刷新额度。"""
+        self._last_credits_error = ""
         credits = await self._fetch_credits(force=True)
         if credits is None:
-            return _api_fail("额度刷新失败，请确认已登录且网络可用")
+            return _api_fail(self._last_credits_error or "额度刷新失败，请确认已登录且网络可用")
         return _api_ok(self._credits_model(credits), message="额度已刷新")
 
     async def api_logout(self) -> Any:
         """退出登录：删除本区域凭据。"""
         self._store.logout()
         self._credits_cache = None
+        self._last_credits_error = ""
+        self._clear_session_notice()
         return _api_ok(None, message="已退出登录")
 
     async def api_import(self, payload: ImportRequest) -> Any:
@@ -621,6 +662,8 @@ class WorkBuddyConnect(_PluginBase):
         self._pending_login = None
         self.save_data("pending_login", None)
         self._credits_cache = None
+        self._last_credits_error = ""
+        self._clear_session_notice()
         self._start_warmup()
         if self._notify:
             self.post_message(
@@ -642,7 +685,9 @@ class WorkBuddyConnect(_PluginBase):
         except PermissionError as error:
             return {"date": protocol.utc8_date_string(), "status": "error",
                     "message": str(error), "amount": None}
-        result = await self._checkin_service.check_in(credential)
+        result = await self._checkin_service.check_in(
+            credential, on_unauthorized=self._refresh_after_unauthorized,
+        )
         self._last_checkin = result
         self.save_data("last_checkin", result)
         log = self.get_data("checkin_log") or []
@@ -669,8 +714,10 @@ class WorkBuddyConnect(_PluginBase):
             credits = await self._upstream.fetch_credits(credential)
             self._credits_cache = credits
             self._credits_cached_at = now
+            self._last_credits_error = ""
             return credits
         except Exception as error:  # noqa: BLE001
+            self._last_credits_error = str(error)
             logger.warning(f"WorkBuddy 额度查询失败：{error}")
             return self._credits_cache
 
@@ -744,6 +791,7 @@ class WorkBuddyConnect(_PluginBase):
             llmBaseUrl=self._llm_base_url(),
             llmApiKey=self._api_key,
             defaultModel=default_model,
+            sessionNotice=self._session_notice or None,
         )
 
     def _start_warmup(self) -> None:
@@ -1076,8 +1124,18 @@ class WorkBuddyConnect(_PluginBase):
             )
             login_type = "warning"
         else:
-            login_html = "<p style='margin:0'><b>未登录</b>：点击「生成登录链接」，在浏览器完成 WorkBuddy 授权。</p>"
-            login_type = "info"
+            notice_html = ""
+            if status.sessionNotice:
+                notice_html = (
+                    "<p style='margin:0 0 6px 0'><b>会话已失效</b>："
+                    f"{_html.escape(status.sessionNotice)}</p>"
+                )
+            login_html = (
+                notice_html
+                + "<p style='margin:0'><b>未登录</b>：点击「生成登录链接」，在浏览器完成 WorkBuddy 授权。"
+                "（同一账号在桌面客户端/网页登录会与插件会话互顶，建议办理独立账号或只保留一端。）</p>"
+            )
+            login_type = "warning" if status.sessionNotice else "info"
 
         # 额度区块
         if status.credits is not None:

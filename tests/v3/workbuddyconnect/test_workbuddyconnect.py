@@ -77,6 +77,25 @@ class TestErrorClassification(unittest.TestCase):
         self.assertEqual(
             protocol.classify_upstream_error(401, "Offline user session not found"), "session_dead")
         self.assertEqual(protocol.classify_upstream_error(400, "code 12153"), "session_dead")
+        # 裸 HTML 401 同样按会话失效映射为 401，便于客户端触发刷新/重新登录
+        self.assertEqual(
+            protocol.classify_upstream_error(401, "<html><title>401 Authorization Required</title></html>"),
+            "session_dead")
+
+    def test_session_revoked_markers_not_html_401(self):
+        self.assertTrue(protocol.is_session_revoked(
+            401, '{"code":12153,"msg":"invalid_grant: refresh token revoked"}'))
+        self.assertTrue(protocol.is_session_revoked(400, "12153 refresh token failed"))
+        # 裸 openresty 401 页不能当作吊销证据
+        self.assertFalse(protocol.is_session_revoked(
+            401, "<html><head><title>401 Authorization Required</title></head><body>openresty</body></html>"))
+
+    def test_describe_upstream_failure_hides_html(self):
+        text = protocol.describe_upstream_failure(
+            401, "<html><head><title>401 Authorization Required</title></head><body>openresty</body></html>")
+        self.assertIn("401", text)
+        self.assertNotIn("<html", text.lower())
+        self.assertEqual(protocol.describe_upstream_failure(500, '{"msg":"boom"}'), 'http 500：{"msg":"boom"}')
 
     def test_429_distinguishes_credit_and_rate(self):
         self.assertEqual(
@@ -451,6 +470,10 @@ class TestCheckinClassification(unittest.TestCase):
 
     def test_error(self):
         self.assertEqual(protocol.classify_checkin_response(500, '{"msg":"boom"}')["status"], "error")
+        html_error = protocol.classify_checkin_response(
+            401, "<html><title>401 Authorization Required</title><body>openresty</body></html>")
+        self.assertEqual(html_error["status"], "error")
+        self.assertNotIn("<html", html_error["message"].lower())
 
 
 class TestCredentialStore(unittest.TestCase):
@@ -520,6 +543,76 @@ class TestCredentialStore(unittest.TestCase):
                     "region": "global",
                     "auth": self.SAMPLE["auth"] | {"domain": "www.workbuddy.ai", "realm": "global"},
                 }))
+
+
+class TestCredentialStoreRecovery(unittest.IsolatedAsyncioTestCase):
+    """401 强制续期、单飞与吊销清理。"""
+
+    def _make_store(self, tmp, refresh):
+        store = auth.CredentialStore(
+            path=Path(tmp) / ".workbuddy-auth.json", expected_region="cn",
+            refresh_func=refresh,
+        )
+        store.save(auth.WorkBuddyCredential(
+            access_token="old-at", refresh_token="rt-1",
+            expires_at_ms=int(time.time() * 1000) + 3600_000,
+            domain="copilot.tencent.com", uid="u-1", region="cn",
+        ))
+        return store
+
+    async def test_force_refresh_on_401_updates_token(self):
+        calls = []
+
+        async def refresh(credential):
+            calls.append(credential.refresh_token)
+            return {"accessToken": "new-at", "refreshToken": "rt-2", "expiresInSec": 3600}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._make_store(tmp, refresh)
+            refreshed = await store.refresh_after_unauthorized("old-at")
+            self.assertEqual(refreshed.access_token, "new-at")
+            self.assertEqual(store.current().access_token, "new-at")
+            self.assertEqual(store.current().refresh_token, "rt-2")
+            self.assertEqual(calls, ["rt-1"])
+
+    async def test_concurrent_401_single_flight(self):
+        import asyncio
+        calls = []
+
+        async def refresh(credential):
+            calls.append(credential.refresh_token)
+            await asyncio.sleep(0.01)
+            return {"accessToken": "new-at", "refreshToken": "rt-2", "expiresInSec": 3600}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._make_store(tmp, refresh)
+            results = await asyncio.gather(*(
+                store.refresh_after_unauthorized("old-at") for _ in range(5)
+            ))
+            self.assertEqual({item.access_token for item in results}, {"new-at"})
+            self.assertEqual(calls, ["rt-1"])
+
+    async def test_revoked_refresh_clears_credential(self):
+        async def refresh(credential):
+            raise RuntimeError(
+                "12153: refresh token failed:idsvc token: invalid_grant: refresh token revoked (http 401)")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._make_store(tmp, refresh)
+            with self.assertRaises(auth.SessionRevokedError) as ctx:
+                await store.refresh_after_unauthorized("old-at")
+            self.assertIsNone(store.current())
+            self.assertIn("顶掉", str(ctx.exception))
+
+    async def test_bare_html_401_keeps_credential(self):
+        async def refresh(credential):
+            raise RuntimeError("workbuddy 上游请求失败：上游网关 401 Authorization Required")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._make_store(tmp, refresh)
+            with self.assertRaises(auth.TokenRefreshError):
+                await store.refresh_after_unauthorized("old-at")
+            self.assertIsNotNone(store.current())
 
 
 class TestCatalogStore(unittest.TestCase):

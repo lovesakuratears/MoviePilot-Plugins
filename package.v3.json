@@ -37,7 +37,7 @@
     "name": "WorkBuddy连接器",
     "description": "将 WorkBuddy（国内版）/ WorkBuddy AI（国际版）模型接入 MoviePilot 智能助手：OpenAI 兼容接口、额度查询、每日签到。",
     "labels": "AI,智能助手",
-    "version": "1.0.5",
+    "version": "1.0.6",
     "icon": "Workbuddy_A.png",
     "author": "lovesakuratears",
     "author_url": "https://github.com/lovesakuratears/MoviePilot-Plugins",
@@ -45,6 +45,7 @@
     "system_version": ">=3.0.0",
     "level": 1,
     "history": {
+      "v1.0.6": "处理同一账号多端登录互顶导致的 401/12153：上游 401 时强制续期令牌并重试一次（聊天/目录/额度/签到）；刷新令牌被吊销时清除失效凭据并在详情页提示重新登录，错误信息不再透出网关 HTML 页",
       "v1.0.5": "修复详情页操作按钮报错「服务器返回了无效响应」：管理端点改为返回宿主标准 {success, message, data} 响应结构",
       "v1.0.4": "修复上游 system prompt 渠道校验拦截（400/11128）：system 消息以「You are an AI agent powered by DeepSeek Harness」开头时自动加零宽前缀绕过，避免「请求被拦截」",
       "v1.0.3": "修复「接入智能助手」区块文字排版：改用表格布局，标签与值各占一列互不挤压",

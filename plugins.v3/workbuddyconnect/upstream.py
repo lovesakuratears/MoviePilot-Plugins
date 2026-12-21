@@ -27,6 +27,16 @@ except ImportError:  # 纯逻辑测试环境回退
     import httpx as _httpx  # type: ignore
 
 
+class UpstreamRequestError(RuntimeError):
+    """上游 HTTP/信封失败；保留状态与原始响应体，供 401 自动续期与吊销判定。"""
+
+    def __init__(self, message: str, status: int = 0, body: str = "", kind: str = ""):
+        super().__init__(message)
+        self.status = status
+        self.body = body
+        self.kind = kind
+
+
 class ChatStreamResult:
     """聊天结果：成功持有可流式读取的响应，失败携带分类信息。"""
 
@@ -46,16 +56,25 @@ class WorkBuddyUpstreamClient:
     """
 
     def __init__(self, http_client: Optional[Any] = None,
-                 chat_identity=None, app_version_getter=None):
+                 chat_identity=None, app_version_getter=None,
+                 on_unauthorized=None):
         """
         :param http_client: 可注入的 httpx2.AsyncClient（测试用）；缺省按需建短连接
         :param chat_identity: callable(region) -> (client_version, cli_version|None)
         :param app_version_getter: callable() -> str，国际版目录 UA 版本
+        :param on_unauthorized: callable(credential) -> 新凭据；401 时强制续期一次并重试
         """
         self._client = http_client
         self._chat_identity = chat_identity
         self._app_version_getter = app_version_getter
+        self._on_unauthorized = on_unauthorized
         self.last_catalog: Optional[Dict[str, Any]] = None
+
+    async def _refresh_after_401(self, credential: Any) -> Any:
+        """收到 401 时强制刷新令牌，交给上层 CredentialStore 单飞处理。"""
+        if self._on_unauthorized is None:
+            raise PermissionError("上游返回 401 且未配置自动续期；请重新登录 WorkBuddy")
+        return await self._on_unauthorized(credential)
 
     # -- 内部 HTTP ------------------------------------------------------------
 
@@ -117,62 +136,91 @@ class WorkBuddyUpstreamClient:
         """
         region = protocol.realm_of(credential)
         variant = variant_for_region(region)
-        uid = getattr(credential, "uid", "") or ""
         if region == "global":
             prepared = protocol.prepare_international_chat_body(body_json, default_effort)
         else:
             prepared = protocol.prepare_chat_body(body_json, default_effort)
-        prepared = protocol.with_prompt_cache_key(prepared, uid)
-        headers = protocol.with_gateway_chat_headers(
-            protocol.build_chat_headers(credential, self._chat_ua(region)), prepared,
-        )
+        current = credential
         last_failure: Optional[Dict[str, Any]] = None
-        for path in variant.chat_paths():
-            try:
-                response = await self._send(
-                    "POST", f"{variant.chat_base()}{path}", headers, prepared, stream=True,
-                    timeout=600.0,
-                )
-            except Exception as error:  # noqa: BLE001 - 传输失败可试下一个路径
-                last_failure = {"status": 0, "text": f"transport error: {error}"}
-                continue
-            if response.status_code < 400:
-                return ChatStreamResult(True, response=response)
-            # 流式响应的错误体必须先读入内存才能取 text
-            failure_text = ""
-            try:
-                await response.aread()
-                failure_text = (response.text or "")[:ERROR_BODY_LIMIT]
-            except Exception:  # noqa: BLE001
+        attempts = 0
+        for attempt in (0, 1):
+            attempts = attempt + 1
+            uid = getattr(current, "uid", "") or ""
+            prepared_body = protocol.with_prompt_cache_key(prepared, uid)
+            headers = protocol.with_gateway_chat_headers(
+                protocol.build_chat_headers(current, self._chat_ua(region)), prepared_body,
+            )
+            retry_auth = False
+            for path in variant.chat_paths():
+                try:
+                    response = await self._send(
+                        "POST", f"{variant.chat_base()}{path}", headers, prepared_body, stream=True,
+                        timeout=600.0,
+                    )
+                except Exception as error:  # noqa: BLE001 - 传输失败可试下一个路径
+                    last_failure = {"status": 0, "text": f"transport error: {error}"}
+                    continue
+                if response.status_code < 400:
+                    return ChatStreamResult(True, response=response)
+                # 流式响应的错误体必须先读入内存才能取 text
                 failure_text = ""
-            status = response.status_code
-            await self._aclose(response)
-            last_failure = {"status": status, "text": failure_text}
-            if not protocol.path_fallback_status(status, failure_text):
+                try:
+                    await response.aread()
+                    failure_text = (response.text or "")[:ERROR_BODY_LIMIT]
+                except Exception:  # noqa: BLE001
+                    failure_text = ""
+                status = response.status_code
+                await self._aclose(response)
+                last_failure = {"status": status, "text": failure_text}
+                if status == 401 and attempt == 0:
+                    retry_auth = True
+                    break
+                if not protocol.path_fallback_status(status, failure_text):
+                    break
+            if not retry_auth:
                 break
+            try:
+                refreshed = await self._refresh_after_401(current)
+            except Exception as error:  # noqa: BLE001 - 会话吊销/续期失败统一回给调用方
+                return ChatStreamResult(False, status=401, kind="session_dead", message=str(error))
+            if (getattr(refreshed, "access_token", "") or "") == (getattr(current, "access_token", "") or ""):
+                return ChatStreamResult(
+                    False, status=401, kind="session_dead",
+                    message="上游返回 401 且未能取得新令牌，请重新登录 WorkBuddy",
+                )
+            current = refreshed
         failure = last_failure or {"status": 0, "text": "no chat endpoint answered"}
         status = failure["status"]
         kind = "server" if status == 0 else protocol.classify_upstream_error(status, failure["text"])
-        return ChatStreamResult(False, status=status, kind=kind, message=failure["text"])
+        message = protocol.describe_upstream_failure(status, failure["text"])
+        if status == 401 and attempts > 1:
+            message += "；已自动续期仍被拒绝，请重新登录 WorkBuddy"
+        return ChatStreamResult(False, status=status, kind=kind, message=message)
 
     # -- 信封调用 -------------------------------------------------------------
 
     async def _envelope_request(self, method: str, url: str, headers: Dict[str, str],
                                 body: Optional[str] = None) -> Dict[str, Any]:
         response = await self._send(method, url, headers, body)
+        status = response.status_code
         text = response.text or ""
         try:
             parsed = json.loads(text)
         except (ValueError, TypeError):
-            raise RuntimeError(
-                f"workbuddy 上游返回非 JSON（http {response.status_code}）：{text[:160]}"
-            ) from None
+            kind = "server" if status < 400 else protocol.classify_upstream_error(status, text)
+            message = (
+                f"workbuddy 上游请求失败：{protocol.describe_upstream_failure(status, text)}"
+                if status >= 400 else f"workbuddy 上游返回非 JSON（http {status}）"
+            )
+            raise UpstreamRequestError(message, status=status, body=text, kind=kind) from None
         envelope = protocol.read_envelope(parsed)
-        if response.status_code >= 400 or envelope["code"] != 0:
-            kind = protocol.classify_upstream_error(response.status_code, envelope["msg"] or text)
-            raise RuntimeError(
-                f"workbuddy 上游 {kind}（http {response.status_code}, code {envelope['code']}）："
-                f"{(envelope['msg'] or text)[:160]}"
+        if status >= 400 or envelope["code"] != 0:
+            kind = protocol.classify_upstream_error(status, text)
+            detail = envelope["msg"] if isinstance(envelope.get("msg"), str) and envelope["msg"] else ""
+            if not detail or protocol.is_html_body(detail):
+                detail = protocol.describe_upstream_failure(status, text)
+            raise UpstreamRequestError(
+                f"workbuddy 上游 {kind}（{detail[:200]}）", status=status, body=text, kind=kind,
             )
         return envelope
 
@@ -202,6 +250,22 @@ class WorkBuddyUpstreamClient:
     # -- 模型目录 -------------------------------------------------------------
 
     async def fetch_models(self, credential: Any) -> List[Dict[str, Any]]:
+        """拉取模型目录；遇到 401 自动续期并重试一次。"""
+        current = credential
+        for attempt in (0, 1):
+            try:
+                return await self._fetch_models_once(current)
+            except UpstreamRequestError as error:
+                if error.status == 401 and attempt == 0:
+                    current = await self._refresh_after_401(current)
+                    continue
+                message = f"模型目录获取失败：{error}"
+                if error.status == 401:
+                    message += "；请重新登录 WorkBuddy"
+                raise RuntimeError(message) from error
+        raise RuntimeError("模型目录获取失败")
+
+    async def _fetch_models_once(self, credential: Any) -> List[Dict[str, Any]]:
         """
         拉取模型目录。国内版走官方 CLI 同款接口；国际版走 App 文档接口
         （按 UA 分流，携带 App 形态 UA）。两种响应形态统一解析。
@@ -245,6 +309,22 @@ class WorkBuddyUpstreamClient:
     # -- 积分/额度 ------------------------------------------------------------
 
     async def fetch_credits(self, credential: Any) -> Dict[str, Any]:
+        """聚合剩余积分；遇到 401 自动续期并重试一次。"""
+        current = credential
+        for attempt in (0, 1):
+            try:
+                return await self._fetch_credits_once(current)
+            except UpstreamRequestError as error:
+                if error.status == 401 and attempt == 0:
+                    current = await self._refresh_after_401(current)
+                    continue
+                message = f"额度查询失败：{error}"
+                if error.status == 401:
+                    message += "；请重新登录 WorkBuddy"
+                raise RuntimeError(message) from error
+        raise RuntimeError("额度查询失败")
+
+    async def _fetch_credits_once(self, credential: Any) -> Dict[str, Any]:
         """
         聚合剩余积分。国内版企业账号走企业专用接口（个人接口对其返回空
         资源包列表，会渲染成错误的 0 积分）；其余走个人资源包接口。
@@ -264,12 +344,24 @@ class WorkBuddyUpstreamClient:
             )
             last_status = response.status_code
             text = response.text or ""
+            if response.status_code == 401:
+                raise UpstreamRequestError(
+                    f"workbuddy 上游请求失败：{protocol.describe_upstream_failure(401, text)}",
+                    status=401, body=text, kind="session_dead",
+                )
             if response.status_code < 400 or not protocol.path_fallback_status(response.status_code):
                 try:
                     parsed = json.loads(text)
                 except (ValueError, TypeError):
+                    if response.status_code >= 400:
+                        raise UpstreamRequestError(
+                            f"workbuddy 计费端点请求失败："
+                            f"{protocol.describe_upstream_failure(response.status_code, text)}",
+                            status=response.status_code, body=text,
+                            kind=protocol.classify_upstream_error(response.status_code, text),
+                        ) from None
                     raise RuntimeError(
-                        f"workbuddy 计费端点返回非 JSON（http {response.status_code}）：{text[:160]}"
+                        f"workbuddy 计费端点返回非 JSON（http {response.status_code}）"
                     ) from None
                 envelope = protocol.read_envelope(parsed)
                 break

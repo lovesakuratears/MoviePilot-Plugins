@@ -44,6 +44,16 @@ SOFT_RATE_MARKERS: Tuple[str, ...] = (
 # 会话失效标记：需要重新登录
 SESSION_DEAD_MARKERS: Tuple[str, ...] = ("Offline user session not found", "12153")
 
+# 明确的会话吊销标记（刷新令牌失效）。裸 HTML 401 不在此列：
+# 网关边缘对匿名/被拒路由也会返回同一张 openresty 401 页，不能据此永久判吊销。
+SESSION_REVOKED_MARKERS: Tuple[str, ...] = (
+    "12153",
+    "invalid_grant",
+    "refresh token revoked",
+    "session revoked",
+    "offline user session not found",
+)
+
 # 上游暴露的 reasoning_effort 取值集合（目录元数据词汇）
 EFFORT_VALUES: Tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
 # 线上校验实际接受的集合更大（含 minimal/none），仅作归一化目标参考
@@ -65,6 +75,8 @@ def classify_upstream_error(status: int, body: str) -> str:
     for marker in SESSION_DEAD_MARKERS:
         if marker in body:
             return "session_dead"
+    if status == 401:
+        return "session_dead"
     if status == 429:
         for marker in HARD_CREDIT_MARKERS_ON_429:
             if marker.lower() in lower or marker in body:
@@ -98,6 +110,44 @@ def is_interception_page(body: str) -> bool:
     """判断 403 响应体是否为 WAF 拦截页（HTML），而非 API 拒绝（JSON）。"""
     head = body[:2048].lower()
     return "<html" in head or "<!doctype html" in head
+
+
+def is_session_revoked(status: int, body: str) -> bool:
+    """
+    响应是否明确表明登录会话/刷新令牌已被上游吊销。
+
+    只认业务 JSON 的明确标记（12153 / invalid_grant / revoked 等）；
+    裸 HTML 401 可能只是网关边缘拒绝某条路由，不能据此清除凭据。
+    """
+    text = body or ""
+    lower = text.lower()
+    for marker in SESSION_REVOKED_MARKERS:
+        if marker.lower() in lower:
+            return True
+    return False
+
+
+def is_html_body(body: str) -> bool:
+    """响应体是否为 HTML 错误页（openresty/APISIX 网关页等）。"""
+    head = (body or "")[:4096].lower()
+    return "<html" in head or "<!doctype html" in head or "<title" in head
+
+
+def describe_upstream_failure(status: int, body: str) -> str:
+    """
+    把上游失败响应整理成可读短句，避免把整篇 HTML 网关错误页透出给用户。
+
+    保留状态码便于诊断；JSON/纯文本只压空白并截断。
+    """
+    text = body or ""
+    if is_html_body(text):
+        if status == 401:
+            return "上游网关 401 Authorization Required（登录态失效或被网关拒绝）"
+        return f"上游网关返回 HTML 错误页（http {status}）"
+    compact = re.sub(r"\s+", " ", text).strip()
+    if status >= 400:
+        return f"http {status}：{compact[:200]}" if compact else f"http {status}"
+    return compact[:200] or f"http {status}"
 
 
 def path_fallback_status(status: int, body: Optional[str] = None) -> bool:
@@ -1110,6 +1160,6 @@ def classify_checkin_response(status: int, body_text: str) -> Dict[str, Any]:
         return {"status": "claimed", "message": msg or "Check-in successful", "amount": amount}
     return {
         "status": "error",
-        "message": msg or f"HTTP {status}: {body_text[:100]}",
+        "message": msg or describe_upstream_failure(status, body_text),
         "amount": None,
     }
