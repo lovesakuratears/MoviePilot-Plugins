@@ -19,9 +19,44 @@ import secrets
 import threading
 import time
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Generic, List, Optional, Tuple, TypeVar
 
 from pydantic import BaseModel, Field
+
+# ---------------------------------------------------------------------------
+# 宿主响应 envelope：详情页按钮由宿主 PageRender 通过普通数据客户端调用，
+# 该客户端只接受 {success, message, data} 三段式结构，否则报「服务器返回了无效响应」。
+# 这里优先复用宿主 schemas.Response，离线测试环境回退到同结构占位模型。
+# ---------------------------------------------------------------------------
+
+try:
+    from app import schemas as _host_schemas
+    ApiResponse = _host_schemas.Response
+except Exception:  # noqa: BLE001
+    _T = TypeVar("_T")
+    try:
+        from pydantic.generics import GenericModel as _GenericModel
+    except Exception:  # noqa: BLE001
+        _GenericModel = BaseModel
+
+    class _FallbackResponse(_GenericModel, Generic[_T]):  # type: ignore[misc]
+        """离线测试占位：与宿主 schemas.Response 一致的三段式响应。"""
+
+        success: bool = True
+        message: str = ""
+        data: Optional[_T] = None
+
+    ApiResponse = _FallbackResponse
+
+
+def _api_ok(data: Any = None, message: str = "") -> Any:
+    """构造成功 envelope。"""
+    return ApiResponse(success=True, message=message, data=data)
+
+
+def _api_fail(message: str, data: Any = None) -> Any:
+    """构造业务失败 envelope（HTTP 仍为 200，由宿主统一提示 message）。"""
+    return ApiResponse(success=False, message=message, data=data)
 
 # ---------------------------------------------------------------------------
 # 宿主导入：优先 V3 稳定 SDK，回退旧版路径；都不可用时提供离线测试占位
@@ -213,7 +248,7 @@ class WorkBuddyConnect(_PluginBase):
     plugin_name = "WorkBuddy连接器"
     plugin_desc = "将 WorkBuddy（国内版）/ WorkBuddy AI（国际版）模型接入智能助手：OpenAI 兼容接口、额度查询、每日签到。"
     plugin_icon = "Workbuddy_A.png"
-    plugin_version = "1.0.4"
+    plugin_version = "1.0.5"
     plugin_author = "lovesakuratears"
     author_url = "https://github.com/lovesakuratears/MoviePilot-Plugins"
     plugin_config_prefix = "workbuddyconnect_"
@@ -460,12 +495,16 @@ class WorkBuddyConnect(_PluginBase):
     # 管理端点（详情页按钮 / 前端调用，走宿主 bear 认证）
     # ==================================================================
 
-    async def api_login_begin(self, payload: Optional[LoginBeginRequest] = None) -> LoginBeginResult:
+    async def api_login_begin(self, payload: Optional[LoginBeginRequest] = None) -> Any:
         """发起设备授权登录，返回授权链接。"""
         region = payload.region if payload and payload.region else self._region
         if region not in (REGION_CN, REGION_GLOBAL):
             region = self._region
-        attempt = await self._login_client.begin(region)
+        try:
+            attempt = await self._login_client.begin(region)
+        except Exception as error:  # noqa: BLE001
+            logger.warning(f"WorkBuddy 发起登录失败：{error}")
+            return _api_fail(f"发起登录失败：{error}")
         self._pending_login = {
             "state": attempt["state"],
             "authUrl": attempt["authUrl"],
@@ -473,54 +512,78 @@ class WorkBuddyConnect(_PluginBase):
             "createdAt": time.time(),
         }
         self.save_data("pending_login", self._pending_login)
-        return LoginBeginResult(**attempt)
+        return _api_ok(LoginBeginResult(**attempt), message="登录链接已生成")
 
-    async def api_login_poll(self, payload: Optional[LoginPollRequest] = None) -> LoginPollResult:
+    async def api_login_poll(self, payload: Optional[LoginPollRequest] = None) -> Any:
         """轮询一次登录结果；完成即保存凭据。"""
-        return await self._poll_pending_login(payload.state if payload else None)
+        result = await self._poll_pending_login(payload.state if payload else None)
+        if result.status == "error":
+            return _api_fail(result.message or "登录确认失败", result)
+        if result.status == "complete":
+            return _api_ok(result, message=result.message or "登录成功")
+        return _api_ok(result)
 
-    async def api_status(self) -> StatusResult:
+    async def api_status(self) -> Any:
         """插件完整状态。"""
-        return self._build_status()
+        return _api_ok(self._build_status())
 
-    async def api_checkin(self) -> CheckinResult:
+    async def api_checkin(self) -> Any:
         """立即执行每日签到。"""
         result = await self._do_checkin()
-        return CheckinResult(**result)
+        model = CheckinResult(**result)
+        status = result.get("status")
+        if status == "error":
+            return _api_fail(result.get("message") or "签到失败", model)
+        amount = result.get("amount")
+        if status == "claimed":
+            message = f"签到成功，获得 {amount} 积分" if amount else "签到成功"
+        elif status == "already-claimed":
+            message = "今日已签到"
+        elif status == "no-campaign":
+            message = "当前没有进行中的签到活动"
+        else:
+            message = result.get("message") or ""
+        return _api_ok(model, message=message)
 
-    async def api_catalog_refresh(self) -> CatalogRefreshResult:
+    async def api_catalog_refresh(self) -> Any:
         """强制刷新模型目录。"""
         try:
             credential = await self._resolve_credential()
             models = await self._upstream.fetch_models(credential)
             self._catalog.set_live(models)
-            return CatalogRefreshResult(count=len(models), source="live")
+            return _api_ok(
+                CatalogRefreshResult(count=len(models), source="live"),
+                message=f"已刷新 {len(models)} 个模型",
+            )
         except Exception as error:  # noqa: BLE001
             self._catalog.set_error(str(error))
             models = self._catalog.current(signed_in=self._store.status().get("state") == "signed-in")
-            return CatalogRefreshResult(
+            result = CatalogRefreshResult(
                 count=len(models), source=self._catalog.source(), message=str(error),
             )
+            return _api_fail(f"刷新模型目录失败：{error}", result)
 
-    async def api_credits_refresh(self) -> CreditsResult:
+    async def api_credits_refresh(self) -> Any:
         """强制刷新额度。"""
         credits = await self._fetch_credits(force=True)
-        return self._credits_model(credits or {"total": 0, "accounts": []})
+        if credits is None:
+            return _api_fail("额度刷新失败，请确认已登录且网络可用")
+        return _api_ok(self._credits_model(credits), message="额度已刷新")
 
-    async def api_logout(self) -> SimpleResult:
+    async def api_logout(self) -> Any:
         """退出登录：删除本区域凭据。"""
         self._store.logout()
         self._credits_cache = None
-        return SimpleResult(success=True, message="已退出登录")
+        return _api_ok(None, message="已退出登录")
 
-    async def api_import(self, payload: ImportRequest) -> SimpleResult:
+    async def api_import(self, payload: ImportRequest) -> Any:
         """导入 workbuddy.json 凭据文档。"""
         try:
             credential = self._store.import_document(payload.text)
         except ValueError as error:
-            return SimpleResult(success=False, message=str(error))
+            return _api_fail(str(error))
         nickname = credential.nickname or credential.uid or "账号"
-        return SimpleResult(success=True, message=f"已导入 {nickname} 的凭据")
+        return _api_ok(None, message=f"已导入 {nickname} 的凭据")
 
     # ==================================================================
     # 业务实现
@@ -1128,7 +1191,8 @@ class WorkBuddyConnect(_PluginBase):
         """
         OpenAI 兼容端点自管 Bearer 访问密钥（OpenAI SDK 只会发 Authorization 头，
         无法使用宿主的 X-API-KEY 认证），故声明 allow_anonymous 并在端点内校验；
-        管理端点走宿主 bear 认证，供详情页按钮调用。
+        管理端点走宿主 bear 认证，供详情页按钮调用，返回宿主 {success, message, data}
+        envelope（详情页由普通数据客户端渲染，裸模型会报「服务器返回了无效响应」）。
         """
         return [
             {
@@ -1167,7 +1231,7 @@ class WorkBuddyConnect(_PluginBase):
                 "methods": ["POST"],
                 "auth": "bear",
                 "summary": "发起设备授权登录",
-                "response_model": LoginBeginResult,
+                "response_model": ApiResponse[LoginBeginResult],
             },
             {
                 "path": "/login/poll",
@@ -1175,7 +1239,7 @@ class WorkBuddyConnect(_PluginBase):
                 "methods": ["POST"],
                 "auth": "bear",
                 "summary": "轮询登录确认",
-                "response_model": LoginPollResult,
+                "response_model": ApiResponse[LoginPollResult],
             },
             {
                 "path": "/status",
@@ -1183,7 +1247,7 @@ class WorkBuddyConnect(_PluginBase):
                 "methods": ["GET"],
                 "auth": "bear",
                 "summary": "插件状态（登录/额度/模型/接入信息）",
-                "response_model": StatusResult,
+                "response_model": ApiResponse[StatusResult],
             },
             {
                 "path": "/checkin",
@@ -1191,7 +1255,7 @@ class WorkBuddyConnect(_PluginBase):
                 "methods": ["POST"],
                 "auth": "bear",
                 "summary": "立即执行每日签到",
-                "response_model": CheckinResult,
+                "response_model": ApiResponse[CheckinResult],
             },
             {
                 "path": "/catalog/refresh",
@@ -1199,7 +1263,7 @@ class WorkBuddyConnect(_PluginBase):
                 "methods": ["POST"],
                 "auth": "bear",
                 "summary": "刷新模型目录",
-                "response_model": CatalogRefreshResult,
+                "response_model": ApiResponse[CatalogRefreshResult],
             },
             {
                 "path": "/credits/refresh",
@@ -1207,7 +1271,7 @@ class WorkBuddyConnect(_PluginBase):
                 "methods": ["POST"],
                 "auth": "bear",
                 "summary": "刷新额度",
-                "response_model": CreditsResult,
+                "response_model": ApiResponse[CreditsResult],
             },
             {
                 "path": "/logout",
@@ -1215,7 +1279,7 @@ class WorkBuddyConnect(_PluginBase):
                 "methods": ["POST"],
                 "auth": "bear",
                 "summary": "退出登录",
-                "response_model": SimpleResult,
+                "response_model": ApiResponse[None],
             },
             {
                 "path": "/import",
@@ -1223,6 +1287,6 @@ class WorkBuddyConnect(_PluginBase):
                 "methods": ["POST"],
                 "auth": "bear",
                 "summary": "导入 workbuddy.json 凭据",
-                "response_model": SimpleResult,
+                "response_model": ApiResponse[None],
             },
         ]
