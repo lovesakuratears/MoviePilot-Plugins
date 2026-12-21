@@ -250,7 +250,7 @@ class WorkBuddyConnect(_PluginBase):
     plugin_name = "WorkBuddy连接器"
     plugin_desc = "将 WorkBuddy（国内版）/ WorkBuddy AI（国际版）模型接入智能助手：OpenAI 兼容接口、额度查询、每日签到。"
     plugin_icon = "Workbuddy_A.png"
-    plugin_version = "1.0.8"
+    plugin_version = "1.0.9"
     plugin_author = "lovesakuratears"
     author_url = "https://github.com/lovesakuratears/MoviePilot-Plugins"
     plugin_config_prefix = "workbuddyconnect_"
@@ -666,6 +666,11 @@ class WorkBuddyConnect(_PluginBase):
             self._store.save(credential)
         except ValueError as error:
             return LoginPollResult(status="error", message=str(error))
+        expiry_label = (
+            time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(credential.expires_at_ms / 1000))
+            if credential.expires_at_ms else "未知"
+        )
+        logger.info(f"WorkBuddy 登录凭据已保存，accessToken 有效期至 {expiry_label}")
         self._pending_login = None
         self.save_data("pending_login", None)
         self._credits_cache = None

@@ -657,6 +657,48 @@ class TestCredentialStoreRecovery(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(store.current().refresh_token, "rt-new")
 
 
+class TestUpstreamClientCleanup(unittest.IsolatedAsyncioTestCase):
+    """SSE 收尾应调用存在的 aclose，且清理失败不应抛出。"""
+
+    def _load_upstream(self):
+        mod_name = "wbpure.upstream"
+        if mod_name in sys.modules:
+            return sys.modules[mod_name]
+        if "httpx2" not in sys.modules:
+            stub = types.ModuleType("httpx2")
+
+            class _AsyncClient:  # noqa: D401 - 仅占位
+                pass
+
+            stub.AsyncClient = _AsyncClient
+            sys.modules["httpx2"] = stub
+        spec = importlib.util.spec_from_file_location(mod_name, PLUGIN_DIR / "upstream.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = module
+        spec.loader.exec_module(module)
+        return module
+
+    async def test_aclose_exists_and_swallows_cleanup_errors(self):
+        upstream = self._load_upstream()
+        client = upstream.WorkBuddyUpstreamClient()
+        self.assertTrue(callable(getattr(client, "aclose", None)))
+
+        closed = []
+
+        class OkResponse:
+            async def aclose(self):
+                closed.append(True)
+
+        class BrokenResponse:
+            async def aclose(self):
+                raise RuntimeError("connection already gone")
+
+        await client.aclose(OkResponse())
+        await client.aclose(BrokenResponse())
+        await client.aclose(None)
+        self.assertEqual(closed, [True])
+
+
 class TestCatalogStore(unittest.TestCase):
     """目录缓存降级链。"""
 

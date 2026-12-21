@@ -114,6 +114,19 @@ class WorkBuddyUpstreamClient:
             if own is not None:
                 await own.aclose()
 
+    @staticmethod
+    async def aclose(response: Any) -> None:
+        """
+        供上层响应收尾调用（流式透传 / 非流式聚合的 finally）。
+
+        释放失败（连接已被对端关闭、响应对象结构异常等）不应再向外抛出，
+        否则会覆盖已经完整输出的 SSE 内容，并让 Starlette 记录未捕获异常。
+        """
+        try:
+            await WorkBuddyUpstreamClient._aclose(response)
+        except Exception:  # noqa: BLE001
+            pass
+
     def _chat_ua(self, region: str) -> str:
         if self._chat_identity is not None:
             try:
